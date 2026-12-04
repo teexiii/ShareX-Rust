@@ -39,6 +39,8 @@ mod linux_platform;
 #[cfg(target_os = "macos")]
 mod macos_dialogs;
 #[cfg(target_os = "macos")]
+mod macos_drag;
+#[cfg(target_os = "macos")]
 mod macos_keypad;
 mod dialog_types;
 // Used by GPUI's text system wrappers on Windows (`windows.rs`, the reordering) and Linux (`linux_platform.rs`, the
@@ -138,9 +140,8 @@ pub(crate) fn display_metrics(display: gpui::DisplayId, visible: gpui::Bounds<gp
     }
 }
 
-/// Whether ShareX can drag files out of a window here ([`crate::file_drag`]): Windows, X11 and Wayland; not macOS yet
-/// (#422).
-pub(crate) const FILE_DRAG: bool = cfg!(any(windows, target_os = "linux", target_os = "freebsd"));
+/// Whether ShareX can drag files out of a window here ([`crate::file_drag`]): Windows, X11, Wayland and macOS.
+pub(crate) const FILE_DRAG: bool = cfg!(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos"));
 
 /// The system's drag rectangle in pixels, as Avalonia's `GetTapSize(PointerType.Mouse)` gives it: `SM_CXDRAG` and
 /// `SM_CYDRAG` on Windows, 4 x 4 elsewhere.
@@ -184,7 +185,7 @@ pub(crate) fn pointer_left_window(window: &gpui::Window) -> bool {
 }
 
 /// Starts dragging `files` out of `window` with `effects`, and calls `on_end` when it is over. Windows has ShareX's own
-/// drag, X11 and Wayland GPUI's Linux platform's (`linux_drag`); on macOS this does nothing and returns false.
+/// drag, X11 and Wayland GPUI's Linux platform's (`linux_drag`), macOS an AppKit drag session (`macos_drag`).
 pub(crate) fn start_file_drag(
     window: &gpui::Window,
     cx: &mut gpui::App,
@@ -200,7 +201,11 @@ pub(crate) fn start_file_drag(
     {
         linux_drag::start_file_drag(window, cx, files, effects, on_end)
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_drag::start_file_drag(window, cx, files, effects, on_end)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
         let _ = (window, cx, effects, on_end);
         log::debug!("dragging {} file(s) out of a window is not supported on this system", files.len());
@@ -241,7 +246,11 @@ pub(crate) fn file_drag_source() -> Option<gpui::WindowId> {
     {
         linux_drag::file_drag_source()
     }
-    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_drag::file_drag_source()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
         None
     }
