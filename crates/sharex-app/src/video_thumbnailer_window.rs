@@ -25,6 +25,7 @@ use sharex_ui::controls::{button_icon, button_text, ButtonContent};
 use sharex_ui::form::{combo_list_weighted, switch_row};
 use sharex_ui::{dialog, fields, hsla, Theme};
 use std::path::PathBuf;
+use std::cell::Cell;
 use std::rc::Rc;
 use sharex_ui::text_undo::SetText as _;
 
@@ -257,7 +258,54 @@ pub struct VideoThumbnailerWindow {
     progress: (u32, u32),
     error: String,
     focus: FocusHandle,
+    /// The height the contact sheet's option rows are stretched to, as laid out last frame ([`sheet_rows`]).
+    sheet_height: Rc<Cell<f32>>,
+    /// The Thumbnails panel's rows, measured for the gaps its `Grid` leaves.
+    thumbnail_rows: sharex_ui::layout_round::Measured,
+    /// The height the Output panel's rows are stretched to, as laid out last frame ([`output_tracks`]).
+    output_height: Rc<Cell<f32>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The Output panel's `Grid` of four `Auto` rows (no spacing: the heading with its 10px bottom margin, Save to, the
+/// custom folder row, hidden unless chosen, and the two switches with a 10px top margin) sits in the left column's `*`
+/// row, so it is stretched to what the Thumbnails panel leaves, a few device pixels more than its rows, and Avalonia's
+/// `Grid` hands those out a device pixel per row ([`sharex_ui::layout_round::grid_tracks`]), the hidden row too: at 125%
+/// all four rows get one, so Save to starts 38 device pixels under the panel's padding and the switches 3 lower than
+/// their content alone puts them; at 100% the first two rows get the two there are (#1436). `available` is the stretched
+/// height in logical pixels, once measured. Returns the four rows' heights.
+fn output_tracks(available: Option<f32>, custom: bool, scale: f32) -> [f32; 4] {
+    use sharex_ui::layout_round::{grid_tracks, round, round_up};
+    let margin = round(10.0, scale);
+    // Each row's desired height: the content rounded up, plus its margin rounded on its own (`MeasureCore`).
+    let heading = round_up(sharex_ui::form::text_block_line_exact(15.0), scale) + margin;
+    let save = round_up(40.0, scale);
+    let folder = if custom { round_up(40.0, scale) + margin } else { 0.0 };
+    // The switches' own `Grid` (two rows of a 32px switch, 8 apart), rounded up as a whole.
+    let switches = round_up(2.0 * round_up(32.0, scale) + 8.0, scale) + margin;
+    let sizes = [heading, save, folder, switches];
+    match available {
+        Some(height) => grid_tracks(&sizes, height, scale).try_into().unwrap_or(sizes),
+        None => sizes,
+    }
+}
+
+/// The contact sheet panel's `Grid` of eight `Auto` rows (`RowSpacing="10"`) sits in the panel's `*` row, so it is
+/// stretched to the panel's height, and Avalonia's `Grid` then hands the extra height to its rows a device pixel each
+/// ([`sharex_ui::layout_round::grid_tracks`]): each row is a device pixel taller than its content at every scale, the
+/// number boxes stretch with it (41 high at 100%, 51 at 125%) and the rows are 51, 64/63 and 76 device pixels apart
+/// (#1436). `available` is the stretched height in logical pixels, once known. Returns each row's height and the gap
+/// before rows 1 to 7.
+fn sheet_rows(available: Option<f32>, scale: f32) -> (Vec<f32>, Vec<f32>) {
+    use sharex_ui::layout_round::{grid_tracks, round_up, stack};
+    let (number, switch) = (round_up(40.0, scale), round_up(32.0, scale));
+    let sizes = [number, number, number, switch, switch, switch, switch, switch];
+    let tracks = match available {
+        Some(height) => grid_tracks(&sizes, height - 7.0 * 10.0, scale),
+        None => sizes.to_vec(),
+    };
+    let (gaps, _) = stack(&tracks, 10.0, scale);
+    (tracks, gaps)
 }
 
 impl VideoThumbnailerWindow {
@@ -305,6 +353,9 @@ impl VideoThumbnailerWindow {
             progress: (0, 1),
             error: String::new(),
             focus: sharex_ui::focus::initial_focus(window, cx),
+            sheet_height: Rc::default(),
+            thumbnail_rows: Default::default(),
+            output_height: Rc::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -460,7 +511,7 @@ impl VideoThumbnailerWindow {
         self.update(cx, |o| number.set(o, value));
     }
 
-    fn numeric(&self, number: Number, enabled: bool, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn numeric(&self, number: Number, enabled: bool, height: f32, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let id = number.id();
         let index = Number::ALL.iter().position(|n| *n == number).unwrap_or(0);
         let state = self.numbers[index].clone();
@@ -471,7 +522,7 @@ impl VideoThumbnailerWindow {
         fields::text_box(p)
             .flex_1()
             .min_w_0()
-            .h(px(40.0))
+            .h(px(height))
             .pr(px(0.0))
             .when(!enabled, |d| d.opacity(0.5))
             .child(
@@ -592,7 +643,9 @@ impl Render for VideoThumbnailerWindow {
         let p = theme.palette.clone();
         let idle = !self.busy;
         let o = self.options.clone();
-        let path_text = self.video_path().map_or_else(|| "No video selected".to_owned(), |p| p.display().to_string());
+        // `Text="{Binding VideoPath, TargetNullValue='No video selected'}"`: the path is never null (an empty string
+        // when there is none), so the C# window shows the stored path as it is and nothing for none (#1436).
+        let path_text = self.options.last_video_path.clone();
         let video_panel = tool_panel(&p)
             .flex()
             .items_center()
@@ -601,45 +654,88 @@ impl Render for VideoThumbnailerWindow {
             .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::NORMAL).text_color(hsla(p.text_secondary)).child(path_text))
             .child(text_button("vt-browse-video", tr(t::VideoThumbnailerWindow_Browse), idle, &p).when(idle, |d| d.on_click(cx.listener(|this, _, w, cx| this.browse_video(w, cx)))));
 
+        let scale = window.scale_factor();
+        let box_height = sharex_ui::layout_round::round_up(40.0, scale);
         let row = |label: &'static str, width: f32, control: gpui::AnyElement| div().flex().items_center().gap(px(10.0)).child(row_label(label, width, &p)).child(control);
-        let thumbnails = tool_panel(&p)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(heading(tr(t::VideoThumbnailerWindow_Thumbnails), &p))
-            .child(row(Number::Count.label(), 125.0, self.numeric(Number::Count, true, &p, cx)))
-            .child(row(tr(t::VideoThumbnailerWindow_Image_format), 125.0, self.combo(OpenCombo::Format, &p, window, cx)))
-            .child(row(Number::MaxWidth.label(), 125.0, self.numeric(Number::MaxWidth, true, &p, cx)))
-            .child(row(tr(t::VideoThumbnailerWindow_Filename_suffix), 125.0, self.text_input(&self.suffix, tr(t::VideoThumbnailerWindow_Filename_suffix), None, &p, cx)))
-            .child(self.switch("vt-random", tr(t::VideoThumbnailerWindow_Choose_a_random_frame_for_each_thumbnail), o.random_frame, true, |o, v| o.random_frame = v, &p, cx));
+        // `Grid RowDefinitions="Auto,..." RowSpacing="10"` at its desired height: the gaps Avalonia leaves, so at 125%
+        // the rows end 3 device pixels lower than flex gaps of 12.5 put them (#1436).
+        let thumbnail_rows = vec![
+            heading(tr(t::VideoThumbnailerWindow_Thumbnails), &p).into_any_element(),
+            row(Number::Count.label(), 125.0, self.numeric(Number::Count, true, box_height, &p, cx)).into_any_element(),
+            row(tr(t::VideoThumbnailerWindow_Image_format), 125.0, self.combo(OpenCombo::Format, &p, window, cx)).into_any_element(),
+            row(Number::MaxWidth.label(), 125.0, self.numeric(Number::MaxWidth, true, box_height, &p, cx)).into_any_element(),
+            row(tr(t::VideoThumbnailerWindow_Filename_suffix), 125.0, self.text_input(&self.suffix, tr(t::VideoThumbnailerWindow_Filename_suffix), None, &p, cx)).into_any_element(),
+            self.switch("vt-random", tr(t::VideoThumbnailerWindow_Choose_a_random_frame_for_each_thumbnail), o.random_frame, true, |o, v| o.random_frame = v, &p, cx),
+        ];
+        let thumbnails = tool_panel(&p).flex().flex_col().children(self.thumbnail_rows.column(thumbnail_rows, 10.0, false, scale));
 
         let custom = o.output_location == ThumbnailLocationType::CustomFolder;
-        let output = tool_panel(&p)
-            .flex_1()
-            .flex()
-            .flex_col()
-            .child(heading(tr(t::VideoThumbnailerWindow_Output), &p).mb(px(10.0)))
-            .child(row(tr(t::VideoThumbnailerWindow_Save_to), 125.0, self.combo(OpenCombo::Output, &p, window, cx)))
-            .when(custom, |d| {
-                d.child(
+        // The four rows in the panel's stretched `*` row ([`output_tracks`]); the area's height is measured. Each row's
+        // content keeps to the top of its row, as the C# combo and switches do; the extra pixel is below it.
+        let measured = self.output_height.get();
+        let tracks = output_tracks((measured > 0.0).then_some(measured), custom, scale);
+        let margin = sharex_ui::layout_round::round(10.0, scale);
+        let center = sharex_ui::layout_round::center;
+        let switch_tracks = sharex_ui::layout_round::grid_tracks(&[sharex_ui::layout_round::round_up(32.0, scale); 2], tracks[3] - margin - 8.0, scale);
+        let output_height = self.output_height.clone();
+        let output = tool_panel(&p).flex_1().flex().flex_col().child(
+            div()
+                .flex_1()
+                .relative()
+                .flex()
+                .flex_col()
+                // The heading and the Save to label are centred (`VerticalAlignment="Center"`) in what their row leaves
+                // them, as Avalonia rounds it: a pixel lower in a row the `Grid` made a pixel taller, at some scales.
+                .child({
+                    let line = sharex_ui::size_to_content::text_block_line(15.0, theme.line_height);
+                    div().h(px(tracks[0])).flex_none().child(heading(tr(t::VideoThumbnailerWindow_Output), &p).mt(px(center(tracks[0] - margin, line, scale))).line_height(px(line)))
+                })
+                .child({
+                    let line = sharex_ui::size_to_content::text_block_line(13.0, theme.line_height);
                     div()
-                        .mt(px(10.0))
+                        .h(px(tracks[1]))
+                        .flex_none()
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(self.text_input(&self.custom_folder, tr(t::VideoThumbnailerWindow_Choose_an_output_folder), Some(tr(t::VideoThumbnailerWindow_Choose_an_output_folder)), &p, cx))
-                        .child(text_button("vt-browse-folder", tr(t::VideoThumbnailerWindow_Browse), idle, &p).when(idle, |d| d.on_click(cx.listener(|this, _, w, cx| this.browse_folder(w, cx))))),
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(row_label(tr(t::VideoThumbnailerWindow_Save_to), 125.0, &p).mt(px(center(tracks[1], line, scale))).line_height(px(line)))
+                        .child(self.combo(OpenCombo::Output, &p, window, cx))
+                })
+                .child(div().h(px(tracks[2])).flex_none().when(custom, |d| {
+                    d.pt(px(margin)).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.text_input(&self.custom_folder, tr(t::VideoThumbnailerWindow_Choose_an_output_folder), Some(tr(t::VideoThumbnailerWindow_Choose_an_output_folder)), &p, cx))
+                            .child(text_button("vt-browse-folder", tr(t::VideoThumbnailerWindow_Browse), idle, &p).when(idle, |d| d.on_click(cx.listener(|this, _, w, cx| this.browse_folder(w, cx))))),
+                    )
+                }))
+                .child(
+                    div()
+                        .h(px(tracks[3]))
+                        .flex_none()
+                        .pt(px(margin))
+                        .flex()
+                        .flex_col()
+                        .child(div().h(px(switch_tracks[0])).flex_none().child(self.switch("vt-upload", tr(t::VideoThumbnailerWindow_Upload_created_thumbnails), o.upload_thumbnails, true, |o, v| o.upload_thumbnails = v, &p, cx)))
+                        .child(div().h(px(switch_tracks[1])).mt(px(8.0)).flex_none().child(self.switch("vt-open-folder", tr(t::VideoThumbnailerWindow_Open_output_folder_when_finished), o.open_directory, true, |o, v| o.open_directory = v, &p, cx))),
                 )
-            })
-            .child(
-                div()
-                    .mt(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(self.switch("vt-upload", tr(t::VideoThumbnailerWindow_Upload_created_thumbnails), o.upload_thumbnails, true, |o, v| o.upload_thumbnails = v, &p, cx))
-                    .child(self.switch("vt-open-folder", tr(t::VideoThumbnailerWindow_Open_output_folder_when_finished), o.open_directory, true, |o, v| o.open_directory = v, &p, cx)),
-            );
+                .child(
+                    gpui::canvas(
+                        move |bounds, window, _| {
+                            let height = f32::from(bounds.size.height);
+                            if (output_height.get() - height).abs() > 1e-3 {
+                                output_height.set(height);
+                                window.on_next_frame(|window, _| window.refresh());
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                ),
+        );
 
         let combined = o.combine_screenshots && idle;
         let combined_header = {
@@ -663,20 +759,44 @@ impl Render for VideoThumbnailerWindow {
             .flex_col()
             .gap(px(12.0))
             .child(combined_header)
-            .child(
+            .child({
+                // The eight rows in the panel's stretched `*` row ([`sheet_rows`]); the area's height is measured.
+                let measured = self.sheet_height.get();
+                let (tracks, gaps) = sheet_rows((measured > 0.0).then_some(measured), scale);
+                let cell = self.sheet_height.clone();
+                let rows: [gpui::AnyElement; 8] = [
+                    row(Number::Columns.label(), 150.0, self.numeric(Number::Columns, combined, tracks[0], &p, cx)).into_any_element(),
+                    row(Number::Padding.label(), 150.0, self.numeric(Number::Padding, combined, tracks[1], &p, cx)).into_any_element(),
+                    row(Number::Spacing.label(), 150.0, self.numeric(Number::Spacing, combined, tracks[2], &p, cx)).into_any_element(),
+                    self.switch("vt-video-info", tr(t::VideoThumbnailerWindow_Add_video_information), o.add_video_info, combined, |o, v| o.add_video_info = v, &p, cx),
+                    self.switch("vt-timestamps", tr(t::VideoThumbnailerWindow_Show_timestamps), o.add_timestamp, combined, |o, v| o.add_timestamp = v, &p, cx),
+                    self.switch("vt-shadows", tr(t::VideoThumbnailerWindow_Draw_thumbnail_shadows), o.draw_shadow, combined, |o, v| o.draw_shadow = v, &p, cx),
+                    self.switch("vt-borders", tr(t::VideoThumbnailerWindow_Draw_thumbnail_borders), o.draw_border, combined, |o, v| o.draw_border = v, &p, cx),
+                    self.switch("vt-keep", tr(t::VideoThumbnailerWindow_Keep_individual_screenshots), o.keep_screenshots, combined, |o, v| o.keep_screenshots = v, &p, cx),
+                ];
                 div()
+                    .flex_1()
+                    .relative()
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(row(Number::Columns.label(), 150.0, self.numeric(Number::Columns, combined, &p, cx)))
-                    .child(row(Number::Padding.label(), 150.0, self.numeric(Number::Padding, combined, &p, cx)))
-                    .child(row(Number::Spacing.label(), 150.0, self.numeric(Number::Spacing, combined, &p, cx)))
-                    .child(self.switch("vt-video-info", tr(t::VideoThumbnailerWindow_Add_video_information), o.add_video_info, combined, |o, v| o.add_video_info = v, &p, cx))
-                    .child(self.switch("vt-timestamps", tr(t::VideoThumbnailerWindow_Show_timestamps), o.add_timestamp, combined, |o, v| o.add_timestamp = v, &p, cx))
-                    .child(self.switch("vt-shadows", tr(t::VideoThumbnailerWindow_Draw_thumbnail_shadows), o.draw_shadow, combined, |o, v| o.draw_shadow = v, &p, cx))
-                    .child(self.switch("vt-borders", tr(t::VideoThumbnailerWindow_Draw_thumbnail_borders), o.draw_border, combined, |o, v| o.draw_border = v, &p, cx))
-                    .child(self.switch("vt-keep", tr(t::VideoThumbnailerWindow_Keep_individual_screenshots), o.keep_screenshots, combined, |o, v| o.keep_screenshots = v, &p, cx)),
-            );
+                    .children(rows.into_iter().enumerate().map(|(i, r)| {
+                        div().h(px(tracks[i])).when(i > 0, |d| d.mt(px(gaps[i - 1]))).flex().flex_col().justify_center().child(r)
+                    }))
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                let height = f32::from(bounds.size.height);
+                                if (cell.get() - height).abs() > 1e-3 {
+                                    cell.set(height);
+                                    window.on_next_frame(|window, _| window.refresh());
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+            });
 
         let can_start = self.can_start();
         let label = tr(t::VideoThumbnailerWindow_Create_thumbnails);
@@ -752,6 +872,48 @@ impl Render for VideoThumbnailerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_contact_sheet_rows_take_a_device_pixel_each_from_the_stretched_grid() {
+        // Device pixels from each row's top to the next, and each row's height.
+        let device = |scale: f32| {
+            let (tracks, gaps) = sheet_rows(Some(400.0), scale);
+            let heights: Vec<f32> = tracks.iter().map(|t| (t * scale).round()).collect();
+            let pitches: Vec<f32> = (0..7).map(|i| ((tracks[i] + gaps[i]) * scale).round()).collect();
+            (heights, pitches)
+        };
+        // Measured on the reference (#1436): the number boxes are 41 high at 100% and 51 at 125%, 51 and 64, 63 apart;
+        // the switch rows are 43 apart at 100% and 54, 54, 53 at 125%.
+        let (heights, pitches) = device(1.0);
+        assert_eq!(heights, [41.0, 41.0, 41.0, 33.0, 33.0, 33.0, 33.0, 33.0]);
+        assert_eq!(pitches, [51.0, 51.0, 51.0, 43.0, 43.0, 43.0, 43.0]);
+        let (heights, pitches) = device(1.25);
+        assert_eq!(heights[0], 51.0);
+        assert_eq!(pitches, [64.0, 63.0, 63.0, 54.0, 54.0, 53.0, 53.0]);
+        // Until the area is measured, the rows keep their content's height.
+        assert_eq!(sheet_rows(None, 1.0).0[0], 40.0);
+    }
+
+    #[test]
+    fn the_output_rows_take_the_stretched_grids_spare_pixels_in_order() {
+        let device = |tracks: [f32; 4], scale: f32| tracks.map(|t| (t * scale).round());
+        // The rows' own heights at 125%: the 15px heading's line (25 in Segoe UI) plus its 12 margin, the 50 combo, the
+        // hidden row, and the switches' 40 + 10 + 40 plus their 12 margin.
+        let content = device(output_tracks(None, false, 1.25), 1.25);
+        let heading = content[0];
+        assert_eq!(content[1..], [50.0, 0.0, 102.0]);
+        // Stretched by three device pixels, the first three rows get one each, the hidden one too; with more, all four
+        // (as measured on the reference: Save to 38 below the panel's padding, the switches 3 lower than without).
+        let sum: f32 = content.iter().sum();
+        assert_eq!(device(output_tracks(Some((sum + 3.0) / 1.25), false, 1.25), 1.25), [heading + 1.0, 51.0, 1.0, 102.0]);
+        assert_eq!(device(output_tracks(Some((sum + 9.0) / 1.25), false, 1.25), 1.25), [heading + 1.0, 51.0, 1.0, 103.0]);
+        // At 100% with two to spare, the heading's and Save to's rows.
+        let content = device(output_tracks(None, false, 1.0), 1.0);
+        let sum: f32 = content.iter().sum();
+        assert_eq!(device(output_tracks(Some(sum + 2.0), false, 1.0), 1.0), [content[0] + 1.0, 41.0, 0.0, content[3]]);
+        // The custom folder row: its 10px margin and the 40px box.
+        assert_eq!(device(output_tracks(None, true, 1.5), 1.5)[2], 15.0 + 60.0);
+    }
 
     #[test]
     fn numbers_keep_their_ranges() {

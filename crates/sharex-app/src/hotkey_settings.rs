@@ -21,6 +21,7 @@ use sharex_ui::escape::{self, Escape};
 use sharex_ui::scroll_bar::ScrollBarExt;
 use sharex_ui::flyout::{dismiss_layer, FlyoutEntry, FlyoutMenu, Toggle};
 use sharex_ui::{hsla, icon, Theme};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How long after a capture ends the key that ended it can still arrive (see `HotkeySettingsWindow::capture_ended`).
@@ -134,6 +135,23 @@ fn closing(_: &mut Window, cx: &mut App) -> bool {
     true
 }
 
+/// The task menu of a hotkey (`OnTaskSelectorClick`) and of a hotkey's Task settings (`TaskMenu`): None, then a
+/// submenu per category, each job a radio item checked when it is `current`. `pick` runs with the chosen job.
+pub(crate) fn job_entries(current: Option<HotkeyType>, pick: impl Fn(HotkeyType, &mut App) + 'static) -> Vec<FlyoutEntry> {
+    let pick = Rc::new(pick);
+    let item = move |job: HotkeyType| {
+        let pick = pick.clone();
+        FlyoutEntry::item(sharex_core::text::hotkey_type_description(job), crate::menus::job_icon(job), move |cx| pick(job, cx)).toggle(Toggle::Radio(current == Some(job)))
+    };
+    let mut entries = vec![item(HotkeyType::None)];
+    for category in [HotkeyCategory::Upload, HotkeyCategory::ScreenCapture, HotkeyCategory::ScreenRecord, HotkeyCategory::Tools, HotkeyCategory::Other] {
+        let jobs: Vec<HotkeyType> = HotkeyType::ALL.iter().copied().filter(|j| j.category() == category).collect();
+        let item = item.clone();
+        entries.push(FlyoutEntry::parent(category_name(category), "", move |_| jobs.iter().map(|j| item(*j)).collect()));
+    }
+    entries
+}
+
 /// `HotkeyType` category names (`EnumExtensions.HotkeyType_Category_*`).
 pub(crate) fn category_name(c: HotkeyCategory) -> &'static str {
     match c {
@@ -155,33 +173,24 @@ impl HotkeySettingsWindow {
     fn open_task_menu(&mut self, index: usize, cx: &mut Context<Self>) {
         let entity = cx.entity();
         let close = entity.clone();
+        // A plain `ContextMenu` (`OnTaskSelectorClick`), not the main window's compact menus: 34px items with padding
+        // 12,8 and the accent on hover (#1436).
         let menu = cx.new(|_| {
-            FlyoutMenu::new(
+            FlyoutMenu::context(
                 format!("task-menu-{index}"),
                 move |cx| {
                     let current = AppState::get(cx).hotkeys.hotkeys.get(index).map(|h| h.task_settings.job);
                     let entity = entity.clone();
-                    let item = move |job: HotkeyType| {
-                        let entity = entity.clone();
-                        FlyoutEntry::item(sharex_core::text::hotkey_type_description(job), crate::menus::job_icon(job), move |cx| {
-                            if let Some(h) = AppState::get_mut(cx).hotkeys.hotkeys.get_mut(index) {
-                                h.task_settings.job = job;
-                            }
-                            hotkeys_changed(cx);
-                            entity.update(cx, |v, cx| {
-                                v.task_menu = None;
-                                cx.notify();
-                            });
-                        })
-                        .toggle(Toggle::Radio(current == Some(job)))
-                    };
-                    let mut entries = vec![item(HotkeyType::None)];
-                    for category in [HotkeyCategory::Upload, HotkeyCategory::ScreenCapture, HotkeyCategory::ScreenRecord, HotkeyCategory::Tools, HotkeyCategory::Other] {
-                        let jobs: Vec<HotkeyType> = HotkeyType::ALL.iter().copied().filter(|j| j.category() == category).collect();
-                        let item = item.clone();
-                        entries.push(FlyoutEntry::parent(category_name(category), "", move |_| jobs.iter().map(|j| item(*j)).collect()));
-                    }
-                    entries
+                    job_entries(current, move |job, cx| {
+                        if let Some(h) = AppState::get_mut(cx).hotkeys.hotkeys.get_mut(index) {
+                            h.task_settings.job = job;
+                        }
+                        hotkeys_changed(cx);
+                        entity.update(cx, |v, cx| {
+                            v.task_menu = None;
+                            cx.notify();
+                        });
+                    })
                 },
                 move |_, cx| {
                     close.update(cx, |v, cx| {
@@ -421,6 +430,17 @@ impl Render for HotkeySettingsWindow {
         let wayland_snippet = crate::hotkeys::wayland_snippet_context(cx);
         let show_trigger_banner = wayland_snippet.as_ref().is_some_and(|ctx| ctx.trigger_only);
 
+        // `ContentGrid`'s rows (toolbar, banner, list) as Avalonia places them at a scale (#1436): the banner's padding
+        // rounds to even and its 34px button up, so it is 61 device pixels high at 125% (58 here before), and each row's
+        // origin rounds from the unrounded sum of the rows above and the 5px spacings. The hotkey rows round the same way:
+        // padding 4,3 to even and the 34px buttons up, 51 device pixels a row at 125% (50 here before).
+        let scale = window.scale_factor();
+        let round = |v: f32| sharex_ui::layout_round::round(v, scale);
+        let button_height = sharex_ui::layout_round::round_up(34.0, scale);
+        let grid_rows = window.use_keyed_state("hotkey-settings-rows", cx, |_, _| sharex_ui::layout_round::Measured::default()).read(cx).clone();
+        grid_rows.set(2, 0.0);
+        let row_gaps = grid_rows.gaps(3, 5.0, scale);
+
         // Toolbar: `Border.tool-panel.docked-top-toolbar` (padding 8, border 1,0,1,1, radius 0,0,4,4, spacing 6).
         let widths = window.use_keyed_state("hotkey-settings-toolbar", cx, |_, _| sharex_ui::layout_round::Measured::default()).read(cx).clone();
         let toolbar = div()
@@ -570,7 +590,7 @@ impl Render for HotkeySettingsWindow {
                 .tab_stop(false)
                 .flex_1()
                 .min_w_0()
-                .h(px(34.0))
+                .h(px(button_height))
                 .px(px(8.0))
                 .py(px(4.0))
                 .flex()
@@ -589,7 +609,9 @@ impl Render for HotkeySettingsWindow {
             let mut task_cell = div().relative().flex_1().min_w_0().flex().child(task_selector);
             if let Some((open, menu)) = &self.task_menu {
                 if *open == index {
-                    task_cell = task_cell.child(div().absolute().top(px(36.0)).left_0().child(gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(4.0)).child(menu.clone())).with_priority(3)));
+                    // `PlacementMode.BottomEdgeAlignedLeft`: flush under the button, at its left edge (#1436; 36px
+                    // left a 2px gap under the 34px button).
+                    task_cell = task_cell.child(div().absolute().top(gpui::relative(1.0)).left_0().child(gpui::deferred(gpui::anchored().snap_to_window_with_margin(px(4.0)).child(menu.clone())).with_priority(3)));
                 }
             }
             let mut a11y = row_a11y(sharex_core::text::hotkey_type_description(job), &hotkey_text, index, selected);
@@ -600,8 +622,8 @@ impl Render for HotkeySettingsWindow {
             rows = rows.child(
                 sharex_ui::focus::list_item(a11y.apply(div().id(("row", index))))
                     .relative()
-                    .px(px(4.0))
-                    .py(px(3.0))
+                    .px(px(round(4.0)))
+                    .py(px(round(3.0)))
                     .rounded(px(4.0))
                     .when_some(row_fill(selected, over, held, hover, pressed), |d, fill| d.bg(hsla(fill)))
                     .flex()
@@ -624,7 +646,7 @@ impl Render for HotkeySettingsWindow {
                         sharex_ui::a11y::name(button_frame(("edit-row", index), &p, false, false), tr(m::HotkeySettingsWindow_EditTaskSettings))
                             .button_tip(tr(m::HotkeySettingsWindow_EditTaskSettings))
                             .tab_stop(false)
-                            .size(px(34.0))
+                            .size(px(button_height))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -639,7 +661,7 @@ impl Render for HotkeySettingsWindow {
                         sharex_ui::a11y::name(button_frame(("hotkey", index), &p, false, false), hotkey_text.clone())
                             .tab_stop(false)
                             .w(px(hotkey_button))
-                            .h(px(34.0))
+                            .h(px(button_height))
                             .px(px(16.0))
                             .py(px(4.0))
                             .flex()
@@ -656,7 +678,7 @@ impl Render for HotkeySettingsWindow {
                             .w(px(32.0))
                             // The column's room beyond the button and the icon, when the heading is the wider.
                             .mr(px(hotkey_trailing))
-                            .h(px(34.0))
+                            .h(px(button_height))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -765,15 +787,17 @@ impl Render for HotkeySettingsWindow {
                     .pb(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-                    .child(toolbar)
+                    // `RowSpacing="5"`: each row's origin rounds from the unrounded sum (#1436).
+                    .child(div().relative().child(toolbar).child(grid_rows.probe(0, false)))
                     // The grid keeps its 5px row spacing around the hidden banner row.
-                    .when(!disabled && !show_trigger_banner, |d| d.child(div().h(px(0.0))))
+                    .when(!disabled && !show_trigger_banner, |d| d.child(div().relative().mt(px(row_gaps[0])).h(px(0.0)).child(grid_rows.probe(1, false))))
                     .when(disabled, |d| {
                         d.child(
+                            div().relative().mt(px(row_gaps[0])).child(grid_rows.probe(1, false)).child(
                             div()
-                                .px(px(8.0))
-                                .py(px(6.0))
+                                // Padding 8,6 to the nearest device pixel (halves to even), as Avalonia rounds it.
+                                .px(px(round(8.0)))
+                                .py(px(round(6.0)))
                                 .bg(hsla(p.control_background))
                                 .scaled_border(1.0)
                                 .border_color(hsla(Rgba8::rgb(0xEF4444)))
@@ -789,18 +813,21 @@ impl Render for HotkeySettingsWindow {
                                         // `EnableHotkeys`: `TaskHelpers.ToggleHotkeys(false)`, which registers them again.
                                         crate::hotkeys::set_disabled(false, cx);
                                     })
-                                    .h(px(34.0))
+                                    .h(px(button_height))
                                     .px(px(9.0)),
                                 ),
+                            ),
                         )
                     })
                     .when_some(wayland_snippet.as_ref().filter(|ctx| ctx.trigger_only), |d, ctx| {
                         let e = cx.entity();
                         d.child(
+                            // Under the disabled banner when both show: a plain 5px gap, and that banner is the measured row.
+                            div().relative().mt(px(if disabled { round(5.0) } else { row_gaps[0] })).when(!disabled, |d| d.child(grid_rows.probe(1, false))).child(
                             div()
                                 .id("wayland-trigger-banner")
-                                .px(px(8.0))
-                                .py(px(6.0))
+                                .px(px(round(8.0)))
+                                .py(px(round(6.0)))
                                 .bg(hsla(p.control_background))
                                 .scaled_border(1.0)
                                 .border_color(hsla(p.border))
@@ -823,12 +850,13 @@ impl Render for HotkeySettingsWindow {
                                             cx.notify();
                                         });
                                     })
-                                    .h(px(34.0))
+                                    .h(px(button_height))
                                     .px(px(9.0)),
                                 ),
+                            ),
                         )
                     })
-                    .child(list),
+                    .child(div().flex_1().min_h_0().mt(px(row_gaps[1])).flex().flex_col().child(list)),
             )
             .when(self.task_menu.is_some(), |d| {
                 d.child(dismiss_layer(sharex_ui::dismiss::Kind::ContextMenu, move |_, cx| {

@@ -15,6 +15,9 @@ pub(crate) struct DisplayMetrics {
     /// The frame's bottom border, also invisible resize border included: all the frame there is below a window that
     /// draws its own title bar ([`centered_with_own_title_bar`]).
     pub bottom_border: i32,
+    /// The largest window Windows makes (`SM_CXMAXTRACK`, `SM_CYMAXTRACK`): a window asked to be larger is cut to it,
+    /// and Avalonia centres the frame it ends up with (1100 device pixels high on a 1080px screen at 100%).
+    pub max_track: (i32, i32),
 }
 
 impl DisplayMetrics {
@@ -235,12 +238,107 @@ pub fn remembered_position(window: &gpui::Window) -> Option<(i32, i32)> {
     crate::sys::frame_rect(window).map(|(x, y, _, _)| (x, y))
 }
 
-/// A window's normal placement to remember where GPUI keeps no restore rectangle (X11): its position
+/// A window's normal placement to remember on X11, without the frame positions [`NormalFrames`] keeps: its position
 /// ([`remembered_position`]) and client size, while it is neither maximized nor full screen. `None` otherwise, and on
 /// the other platforms, where GPUI's bounds give it.
 pub fn normal_placement(window: &gpui::Window) -> Option<((i32, i32), Size<Pixels>)> {
     let position = remembered_position(window)?;
     (!is_maximized(window) && !window.is_fullscreen()).then(|| (position, window.bounds().size))
+}
+
+/// The frame positions (desktop pixels) a window had at the GPUI bounds it was last seen normal at, on X11. GPUI's
+/// X11 backend gives a maximized or full screen window the bounds it restores to (`WindowBounds::Maximized(restore)`,
+/// ShareX's `gpui-pre-linux`, #803), and those name where its frame was then; a restore rectangle seen with none of
+/// them takes the frame's offset from GPUI's origin the newest one had (`SaveNormalWindowPlacement` keeps the frame's
+/// position, #1243).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NormalFrames {
+    /// Newest last.
+    seen: [Option<SeenFrame>; 4],
+}
+
+/// The most a window's frame reaches above or left of its client area, in desktop pixels.
+const DECORATION: i32 = 256;
+
+/// GPUI's bounds of a normal window and its frame's position then.
+type SeenFrame = (Bounds<Pixels>, (i32, i32));
+
+impl NormalFrames {
+    /// The window was normal at `bounds`, its frame at `frame`.
+    pub fn note(&mut self, bounds: Bounds<Pixels>, frame: (i32, i32)) {
+        if self.seen[3] == Some((bounds, frame)) {
+            return;
+        }
+        self.seen.rotate_left(1);
+        self.seen[3] = Some((bounds, frame));
+    }
+
+    /// Where the frame of a window restored to `restore` goes, at `scale`.
+    pub fn frame_of(&self, restore: Bounds<Pixels>, scale: f32) -> Option<(i32, i32)> {
+        let seen = || self.seen.iter().rev().flatten();
+        // The same bounds first: GPUI's origin may stay put while the window is resized (and maximized).
+        if let Some((_, frame)) = seen().find(|(b, _)| *b == restore) {
+            return Some(*frame);
+        }
+        // Otherwise the frame's offset from GPUI's origin. That origin is in desktop coordinates after a synthetic
+        // `ConfigureNotify` (the frame sits a border and a title bar above and left of the client), but inside the
+        // frame after a real one that didn't resize, which gives an offset as far out as the frame itself: only an
+        // offset the size of a frame's decoration is used.
+        let px = |v: Pixels| (f32::from(v) * scale).round() as i32;
+        let offset = |(b, f): &SeenFrame| (f.0 - px(b.origin.x), f.1 - px(b.origin.y));
+        let decoration = |d: i32| (-DECORATION..=DECORATION / 4).contains(&d);
+        let (dx, dy) = seen().map(offset).find(|&(dx, dy)| decoration(dx) && decoration(dy))?;
+        Some((px(restore.origin.x) + dx, px(restore.origin.y) + dy))
+    }
+}
+
+/// What a window on X11 says of its normal placement now ([`x11_normal`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum X11Normal {
+    /// Normal now: its frame's position and client size.
+    Now((i32, i32), Size<Pixels>),
+    /// Maximized or full screen (or restored before its geometry came): where it goes back to, from GPUI's restore
+    /// rectangle.
+    Restore((i32, i32), Size<Pixels>),
+    /// Nothing to take: the last normal placement seen stays.
+    Keep,
+}
+
+/// [`X11Normal`] of `window`, with `frames` kept up to date. `None` off X11.
+///
+/// The window manager's maximize can come as geometry before its state, so a normal sample may be the maximized
+/// bounds; once GPUI has the state its restore rectangle replaces it.
+pub fn x11_normal(window: &gpui::Window, frames: &mut NormalFrames) -> Option<X11Normal> {
+    let frame = remembered_position(window)?;
+    let bounds = window.bounds();
+    Some(x11_normal_of(window.window_bounds(), bounds, frame, is_maximized(window), window.scale_factor(), frames))
+}
+
+fn x11_normal_of(
+    reported: gpui::WindowBounds,
+    bounds: Bounds<Pixels>,
+    frame: (i32, i32),
+    wm_maximized: bool,
+    scale: f32,
+    frames: &mut NormalFrames,
+) -> X11Normal {
+    let restore = |r: Bounds<Pixels>, frames: &NormalFrames| match frames.frame_of(r, scale) {
+        Some(position) => X11Normal::Restore(position, r.size),
+        None => X11Normal::Keep,
+    };
+    match reported {
+        // A window never seen normal reports where it is.
+        gpui::WindowBounds::Maximized(r) | gpui::WindowBounds::Fullscreen(r) if r != bounds => restore(r, frames),
+        gpui::WindowBounds::Maximized(_) | gpui::WindowBounds::Fullscreen(_) => X11Normal::Keep,
+        // Restored, before its normal geometry came.
+        gpui::WindowBounds::Windowed(r) if r != bounds => restore(r, frames),
+        // GPUI hasn't read the maximized state the window manager has set.
+        gpui::WindowBounds::Windowed(_) if wm_maximized => X11Normal::Keep,
+        gpui::WindowBounds::Windowed(_) => {
+            frames.note(bounds, frame);
+            X11Normal::Now(frame, bounds.size)
+        }
+    }
 }
 
 /// A normal placement as `SaveNormalWindowSize` stores it: the position and the size, whole pixels.
@@ -253,21 +351,23 @@ pub struct TrackedPlacement {
     /// The last normal placement seen: the frame's position (desktop pixels) and the client size (GPUI pixels).
     pub normal: Option<((i32, i32), Size<Pixels>)>,
     pub maximized: bool,
+    /// The frame positions that place GPUI's restore rectangle.
+    pub frames: NormalFrames,
 }
 
 impl TrackedPlacement {
     /// A window that opens maximized or not; its normal placement isn't known yet.
     pub fn opening(maximized: bool) -> Self {
-        TrackedPlacement { normal: None, maximized }
+        TrackedPlacement { normal: None, maximized, frames: NormalFrames::default() }
     }
 
     /// Samples the window on X11 (`OnResized`, `OnPositionChanged`): a normal window's placement, and whether it is
     /// maximized. Returns `false`, and changes nothing, elsewhere.
     pub fn sample(&mut self, window: &gpui::Window) -> bool {
-        let Some(position) = remembered_position(window) else { return false };
+        let Some(normal) = x11_normal(window, &mut self.frames) else { return false };
         self.maximized = is_maximized(window);
-        if !self.maximized && !window.is_fullscreen() {
-            self.normal = Some((position, window.bounds().size));
+        if let X11Normal::Now(position, size) | X11Normal::Restore(position, size) = normal {
+            self.normal = Some((position, size));
         }
         true
     }
@@ -439,14 +539,29 @@ pub fn owner_place(owner: &gpui::Window, cx: &App) -> OwnerPlace {
 }
 
 /// `Bounds::centered`, moved to the origin `origin` gives for the display's metrics where they are known.
+///
+/// Where they are, the window asks for its whole `size`, as Avalonia's does: `Bounds::centered` shrinks a size to the
+/// display's work area, but Avalonia sets the client size it was given and centres that frame, and Windows then stops
+/// the window at its maximum tracking size (the screen and a little). So a 720px window at 150% on a 1080px screen
+/// with a 48px taskbar is 1061 device pixels high there, not the work area's 1032 (#1436).
 fn place(display_id: Option<DisplayId>, size: Size<Pixels>, cx: &App, origin: impl FnOnce(DisplayMetrics, (f32, f32)) -> (f32, f32)) -> Bounds<Pixels> {
     let bounds = Bounds::centered(display_id, size, cx);
     let Some(display) = display_id.and_then(|id| cx.find_display(id)).or_else(|| cx.primary_display()) else { return bounds };
     let Some(metrics) = crate::sys::display_metrics(display.id(), display.visible_bounds()) else { return bounds };
-    let client = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let client = (f32::from(size.width), f32::from(size.height));
     let (x, y) = origin(metrics, client);
     let (w, h) = (client_length(client.0, metrics.scale), client_length(client.1, metrics.scale));
     Bounds::new(gpui::point(gpui::px(x), gpui::px(y)), gpui::size(gpui::px(w), gpui::px(h)))
+}
+
+/// A client size as Avalonia's Windows backend makes it at `scale` ([`client_length`] on each side), for a window placed
+/// some other way than [`centered`]: 570 at 125% is 712 device pixels high, where GPUI makes it 713 (#1436). Elsewhere
+/// `size` as it is, as [`centered`] leaves it there.
+pub fn client_size(size: Size<Pixels>, scale: f32) -> Size<Pixels> {
+    if !crate::sys::cuts_client_size() {
+        return size;
+    }
+    gpui::size(gpui::px(client_length(f32::from(size.width), scale)), gpui::px(client_length(f32::from(size.height), scale)))
 }
 
 /// A client length of `logical` pixels as Avalonia's Windows backend sizes the client area at `scale`: it cuts the
@@ -469,10 +584,11 @@ pub fn center_rect(rect: (i32, i32, i32, i32), size: (i32, i32)) -> (i32, i32) {
     (rect.0 + (rect.2 - size.0) / 2, rect.1 + (rect.3 - size.1) / 2)
 }
 
-/// The window's outer size in device pixels: the client size rounded up (`PixelSize.FromSize`) plus the frame.
+/// The window's outer size in device pixels: the client size rounded up (`PixelSize.FromSize`) plus the frame, no larger
+/// than Windows makes a window ([`DisplayMetrics::max_track`]).
 fn frame_size(metrics: DisplayMetrics, client: (f32, f32)) -> (i32, i32) {
-    let DisplayMetrics { scale, frame: (fw, fh), .. } = metrics;
-    ((client.0 * scale).ceil() as i32 + fw, (client.1 * scale).ceil() as i32 + fh)
+    let DisplayMetrics { scale, frame: (fw, fh), max_track: (mw, mh), .. } = metrics;
+    (((client.0 * scale).ceil() as i32 + fw).min(mw), ((client.1 * scale).ceil() as i32 + fh).min(mh))
 }
 
 /// The client origin to give GPUI for a window whose outer rectangle should start at `outer`: GPUI's Windows backend
@@ -502,8 +618,77 @@ fn owner_origin(metrics: DisplayMetrics, owner: (i32, i32, i32, i32), client: (f
 mod tests {
     use super::*;
 
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(gpui::point(gpui::px(x), gpui::px(y)), gpui::size(gpui::px(w), gpui::px(h)))
+    }
+
+    #[test]
+    fn x11_restore_rectangle_replaces_a_maximized_geometry_taken_as_normal() {
+        use gpui::WindowBounds::{Maximized, Windowed};
+        let mut frames = NormalFrames::default();
+        // X11 keeps GPUI's origin where the client sits in its frame; the frame is what moves.
+        let normal = b(0.0, 25.0, 800.0, 600.0);
+        assert_eq!(x11_normal_of(Windowed(normal), normal, (300, 200), false, 1.0, &mut frames), X11Normal::Now((300, 200), normal.size));
+        // The maximize's geometry came before its state: taken as normal for now.
+        let max = b(0.0, 25.0, 1920.0, 1032.0);
+        assert_eq!(x11_normal_of(Windowed(max), max, (0, 0), false, 1.0, &mut frames), X11Normal::Now((0, 0), max.size));
+        // Then GPUI has the state and its restore rectangle: the frame goes back where it was.
+        assert_eq!(x11_normal_of(Maximized(normal), max, (0, 0), true, 1.0, &mut frames), X11Normal::Restore((300, 200), normal.size));
+    }
+
+    #[test]
+    fn x11_state_before_gpui_has_it_keeps_the_last_normal() {
+        let mut frames = NormalFrames::default();
+        let max = b(0.0, 25.0, 1920.0, 1032.0);
+        assert_eq!(x11_normal_of(gpui::WindowBounds::Windowed(max), max, (0, 0), true, 1.0, &mut frames), X11Normal::Keep);
+        assert_eq!(frames, NormalFrames::default());
+    }
+
+    #[test]
+    fn x11_restored_before_its_geometry_came() {
+        let mut frames = NormalFrames::default();
+        let normal = b(0.0, 25.0, 800.0, 600.0);
+        x11_normal_of(gpui::WindowBounds::Windowed(normal), normal, (300, 200), false, 2.0, &mut frames);
+        let max = b(0.0, 25.0, 1920.0, 1032.0);
+        assert_eq!(
+            x11_normal_of(gpui::WindowBounds::Windowed(normal), max, (0, 0), false, 2.0, &mut frames),
+            X11Normal::Restore((300, 200), normal.size)
+        );
+    }
+
+    #[test]
+    fn x11_restore_rectangle_never_seen_takes_the_newest_frame_offset() {
+        let mut frames = NormalFrames::default();
+        // A synthetic ConfigureNotify gives root coordinates: the frame is 10 left and 30 up of the client at 2x.
+        frames.note(b(100.0, 100.0, 400.0, 300.0), (190, 170));
+        assert_eq!(frames.frame_of(b(150.0, 120.0, 500.0, 400.0), 2.0), Some((290, 210)));
+        assert_eq!(NormalFrames::default().frame_of(b(0.0, 0.0, 1.0, 1.0), 1.0), None);
+    }
+
+    #[test]
+    fn x11_frame_offset_skips_an_origin_inside_the_frame() {
+        let mut frames = NormalFrames::default();
+        // Root coordinates: the frame 4 left and 28 up of the client.
+        frames.note(b(296.0, 228.0, 400.0, 300.0), (292, 200));
+        // A real ConfigureNotify that didn't resize: GPUI's origin is the client's place inside the frame.
+        frames.note(b(4.0, 28.0, 400.0, 300.0), (292, 200));
+        assert_eq!(frames.frame_of(b(500.0, 400.0, 640.0, 480.0), 1.0), Some((496, 372)));
+        // Only origins inside the frame: no offset to trust, the last normal placement stays.
+        let mut inside = NormalFrames::default();
+        inside.note(b(4.0, 28.0, 400.0, 300.0), (292, 200));
+        assert_eq!(inside.frame_of(b(500.0, 400.0, 640.0, 480.0), 1.0), None);
+        assert_eq!(x11_normal_of(gpui::WindowBounds::Maximized(b(500.0, 400.0, 640.0, 480.0)), b(0.0, 0.0, 1920.0, 1032.0), (0, 0), true, 1.0, &mut inside), X11Normal::Keep);
+    }
+
+    #[test]
+    fn x11_never_seen_normal_keeps() {
+        let mut frames = NormalFrames::default();
+        let max = b(0.0, 0.0, 1920.0, 1032.0);
+        assert_eq!(x11_normal_of(gpui::WindowBounds::Maximized(max), max, (0, 0), true, 1.0, &mut frames), X11Normal::Keep);
+    }
+
     /// CUBE-WIN-01: a 1920x1080 display at 100% with a 48px taskbar; a resizable window's frame is 16x39.
-    const HD: DisplayMetrics = DisplayMetrics { area: (0, 0, 1920, 1032), scale: 1.0, frame: (16, 39), bottom_border: 8 };
+    const HD: DisplayMetrics = DisplayMetrics { area: (0, 0, 1920, 1032), scale: 1.0, frame: (16, 39), bottom_border: 8, max_track: (1940, 1100) };
 
     /// Where GPUI's Windows backend then puts the window's outer rectangle (`calculate_window_rect`).
     fn window_rect_origin(metrics: DisplayMetrics, origin: (f32, f32)) -> (i32, i32) {
@@ -526,16 +711,28 @@ mod tests {
     #[test]
     fn a_centred_window_uses_the_work_area_and_scale_of_its_display() {
         // A second display to the right at 150%, work area 2560x1392 from 1920,0, frame 22x53 (illustrative).
-        let m = DisplayMetrics { area: (1920, 0, 2560, 1392), scale: 1.5, frame: (22, 53), bottom_border: 11 };
+        let m = DisplayMetrics { area: (1920, 0, 2560, 1392), scale: 1.5, frame: (22, 53), bottom_border: 11, max_track: (i32::MAX, i32::MAX) };
         // 950x720 is 1425x1080 device pixels, a 1447x1133 frame: 1920 + 556 = 2476 (556.5 dropped), 0 + 129 (129.5).
         assert_eq!(window_rect_origin(m, centred_origin(m, (950.0, 720.0))), (2476, 129));
+    }
+
+    #[test]
+    fn a_window_taller_than_its_screen_centres_the_frame_windows_cuts_it_to() {
+        // Measured on the reference at 150% on CUBE-WIN-01 (#1436): the Video trimmer (900x720, 1350x1080 device
+        // pixels) asks for a 1366x1119 frame, Windows makes it 1366x1100 (`SM_CYMAXTRACK`), and Avalonia centres that
+        // in the 1032px work area: 277,-34, with a 1350x1061 client area.
+        let m = DisplayMetrics { scale: 1.5, ..HD };
+        assert_eq!(frame_size(m, (900.0, 720.0)), (1366, 1100));
+        assert_eq!(window_rect_origin(m, centred_origin(m, (900.0, 720.0))), (277, -34));
+        // One that fits keeps its whole frame.
+        assert_eq!(frame_size(m, (900.0, 650.0)), (1366, 1014));
     }
 
     #[test]
     fn a_window_with_its_own_title_bar_centres_its_outer_rectangle() {
         // Tesseract: 2560x1440 at 100% with a 48px taskbar. Measured on the reference: the main window at 822,340,
         // 916x712; here its client area is 900x704 and the frame adds 16x8.
-        let qhd = DisplayMetrics { area: (0, 0, 2560, 1392), scale: 1.0, frame: (16, 39), bottom_border: 8 }.own_title_bar();
+        let qhd = DisplayMetrics { area: (0, 0, 2560, 1392), scale: 1.0, frame: (16, 39), bottom_border: 8, max_track: (1940, 1100) }.own_title_bar();
         assert_eq!(qhd.frame, (16, 8));
         assert_eq!(window_rect_origin(qhd, centred_origin(qhd, (900.0, 704.0))), (822, 340));
         // The Photo editor (1500x920): a 1516x928 rectangle, (1392 - 928) / 2 = 232. The reference's is 1px taller
@@ -602,7 +799,7 @@ mod tests {
         assert_eq!(opened.to_save(), (None, true));
         // A normal window at an odd desktop position (2x): kept exactly. An odd client size at 2x rounds its half to
         // even, as `Math.Round` does.
-        let normal = TrackedPlacement { normal: Some(((1001, 37), gpui::size(gpui::px(650.5), gpui::px(401.5)))), maximized: false };
+        let normal = TrackedPlacement { normal: Some(((1001, 37), gpui::size(gpui::px(650.5), gpui::px(401.5)))), maximized: false, frames: NormalFrames::default() };
         assert_eq!(normal.to_save(), (Some(((1001, 37), (650, 402))), false));
         // Maximized after that: the normal placement is kept for the next time it opens.
         let maximized = TrackedPlacement { maximized: true, ..normal };
@@ -634,8 +831,9 @@ mod tests {
         assert_eq!(window_rect_origin(HD, owner_origin(HD, owner, (680.0, 330.0))), (1920 - 696, 1032 - 369));
         // An owner off the top left corner.
         assert_eq!(window_rect_origin(HD, owner_origin(HD, (-400, -300, 300, 200), (680.0, 330.0))), (0, 0));
-        // Taller than the work area: that axis stays centred on the owner (`ApplyScreenConstraint` skips it).
-        assert_eq!(window_rect_origin(HD, owner_origin(HD, (100, 100, 800, 600), (400.0, 1100.0))), (292, 100 + (600 - 1139) / 2));
+        // Taller than the work area: that axis stays centred on the owner (`ApplyScreenConstraint` skips it), with the
+        // frame Windows cuts the window to (1139 asked, 1100 made, as a centred window measured on the reference, #1436).
+        assert_eq!(window_rect_origin(HD, owner_origin(HD, (100, 100, 800, 600), (400.0, 1100.0))), (292, 100 + (600 - 1100) / 2));
     }
 
     /// Two 1920x1080 monitors side by side under openbox with 40 px top and 25 px bottom margins (`_NET_WORKAREA`),

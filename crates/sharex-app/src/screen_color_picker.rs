@@ -18,7 +18,7 @@ use gpui::{
 use sharex_capture::MonitorInfo;
 use sharex_core::settings::{ScreenColorPickerOptions, TaskSettings};
 use sharex_l10n::{main as m, tr};
-use sharex_region::overlay::{displays_are_x_screens, image_scale, layer_shell_unsupported, match_displays, overlay_bounds, overlay_style, overlay_window_options, session_is_wayland, OverlayStyle};
+use sharex_region::overlay::{displays_are_x_screens, image_scale, layer_shell_unsupported, match_monitors, monitors_in_gpui_units, overlay_bounds, overlay_open_order, overlay_style, overlay_takes_keys, overlay_window_options, session_is_wayland, OverlayStyle};
 use sharex_theme::Rgba8;
 use sharex_tools::screen_color_picker::{self as picker, FrozenScreen, PickResult, MAGNIFIER_PIXEL_COUNT};
 use sharex_ui::{hsla, Theme};
@@ -378,14 +378,14 @@ fn try_open(options: ScreenColorPickerOptions, done: Done, cx: &mut App) -> Resu
         Ok(s) => s,
         Err(e) => return Err((e, done)),
     };
-    let monitors = screenshot.monitors;
+    let mut monitors = screenshot.monitors;
+    monitors_in_gpui_units(&mut monitors, cx);
     let screen = FrozenScreen::new(screenshot.image, screenshot.origin);
     let pointer = sharex_capture::cursor_position();
     let focused = pointer.and_then(|(x, y)| monitors.iter().position(|m| m.bounds.contains(x, y))).unwrap_or(0);
     let wayland = session_is_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref());
     let mut style = overlay_style(std::env::consts::OS, wayland);
     let x_screens = displays_are_x_screens(std::env::consts::OS, wayland);
-    let single_monitor = monitors.len() == 1;
     let state = cx.new(|cx| {
         let mut this = ScreenColorPicker {
             screen,
@@ -410,30 +410,25 @@ fn try_open(options: ScreenColorPickerOptions, done: Done, cx: &mut App) -> Resu
         this
     });
     let displays = cx.displays();
-    let display_rects: Vec<(f32, f32, f32, f32)> = displays
-        .iter()
-        .map(|d| {
-            let b = d.bounds();
-            (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height))
-        })
-        .collect();
-    let monitor_rects: Vec<(f32, f32, f32, f32)> = monitors.iter().map(|m| m.logical).collect();
-    let matched = match_displays(&monitor_rects, &display_rects);
+    let matched = match_monitors(&monitors, &displays);
     let title = tr(m::ScreenColorPicker);
-    for (index, monitor) in monitors.iter().enumerate() {
+    for (position, index) in overlay_open_order(style, monitors.len(), focused).into_iter().enumerate() {
+        let monitor = &monitors[index];
         let display = matched[index].map(|i| &displays[i]);
         let bounds = overlay_bounds(monitor.logical, display.map(|d| d.bounds()), x_screens);
         let display_id = display.map(|d| d.id());
         let focus = index == focused;
         let open = |style: OverlayStyle, cx: &mut App| -> anyhow::Result<WindowHandle<ScreenColorPicker>> {
-            let mut options = overlay_window_options(style, if style == OverlayStyle::LayerShell { layer_bounds(monitor) } else { bounds }, display_id, focus, single_monitor);
+            let mut options = overlay_window_options(style, if style == OverlayStyle::LayerShell { layer_bounds(monitor) } else { bounds }, display_id, focus);
             options.window_background = WindowBackgroundAppearance::Transparent;
             let s = state.clone();
             cx.open_window(options, move |window, cx| {
                 window.set_window_title(title);
+                if overlay_takes_keys(style, focus) {
+                    let handle = s.read(cx).focus.clone();
+                    window.focus(&handle, cx);
+                }
                 if focus {
-                    let focus = s.read(cx).focus.clone();
-                    window.focus(&focus, cx);
                     let keyboard = sharex_ui::native::take_overlay_keyboard(window);
                     s.update(cx, |st, _| st.keyboard = keyboard);
                 }
@@ -441,7 +436,7 @@ fn try_open(options: ScreenColorPickerOptions, done: Done, cx: &mut App) -> Resu
             })
         };
         let opened = match open(style, cx) {
-            Err(e) if style == OverlayStyle::LayerShell && index == 0 && layer_shell_unsupported(&e) => {
+            Err(e) if style == OverlayStyle::LayerShell && position == 0 && layer_shell_unsupported(&e) => {
                 // A compositor without wlr-layer-shell (GNOME): normal windows over each monitor.
                 log::warn!("screen color picker: layer-shell overlay unavailable ({e}); falling back to normal windows");
                 style = OverlayStyle::Windowed;

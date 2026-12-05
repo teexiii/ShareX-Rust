@@ -1138,7 +1138,7 @@ impl Render for FlyoutMenu {
         let (focus_primary, focus_secondary) = crate::focus::focus_colors(&p);
         let any_children = entries.iter().any(|e| matches!(e, FlyoutEntry::Item(i) if i.children.is_some()));
         let full = self.full;
-        let any_toggles = entries.iter().any(|e| matches!(e, FlyoutEntry::Item(i) if i.toggle != Toggle::None));
+        let any_toggles = any_checked(&entries);
         let (any_look_toggles, look_icons) = look.as_ref().map_or((false, false), |l| look_columns(&entries, l));
         let any_icons = has_icons(&entries);
         let (header_width, gesture_width) = match &look {
@@ -1264,7 +1264,7 @@ impl Render for FlyoutMenu {
                         .apply(div().id(index))
                         .when_some(item.tooltip.as_deref().cloned(), |r, t| r.tip_if_enabled(item.enabled, t))
                         .group(group)
-                        .h(px(if full { 34.0 } else { d.menu_item_height }))
+                        .h(px(if full { full_item_height(window.scale_factor()) } else { d.menu_item_height }))
                         .map(|r| if full { r.px(px(12.0)).py(px(2.0)) } else { thickness_padding(r, d.menu_item_padding) })
                         .rounded(px(4.0))
                         .flex()
@@ -1688,6 +1688,13 @@ pub fn dismiss_layer(kind: crate::dismiss::Kind, on_close: impl Fn(&mut Window, 
     crate::dismiss::layer(kind, 2, on_close)
 }
 
+/// Whether the menu has its toggle column: Fluent's `MenuItem` shows `PART_ToggleIconPresenter` only while the item is
+/// checked (`:checked:toggle`, `:checked:radio`), in an `Auto` column the items share, so the column is there only when an
+/// item is checked; a radio group with none of its items checked has none (#1436: the hotkey task menu's root).
+fn any_checked(entries: &[FlyoutEntry]) -> bool {
+    entries.iter().any(|e| matches!(e, FlyoutEntry::Item(i) if i.toggle.checked()))
+}
+
 /// Whether an item of the menu has an icon. Without any, the icon column is left out, as the `MenuItem` template's
 /// shared icon column collapses when no item shows an icon (the destination menus).
 fn has_icons(entries: &[FlyoutEntry]) -> bool {
@@ -1748,6 +1755,14 @@ const FLYOUT_SEPARATOR_MARGIN: (f32, f32) = (6.0, 4.0);
 /// The bottom margin of a separator in a full (`ContextMenu`) menu.
 const FULL_SEPARATOR_MARGIN_BOTTOM: f32 = 1.0;
 
+/// The height of a plain `ContextMenu` item at `scale` (`MenuItem` padding 12,8): its 8 + 8 padding and its 13px line,
+/// whose height Avalonia rounds up to device pixels on its own. The line is 13 × 2724/2048 (Segoe UI's ascent and
+/// descent), so the rows are 34 at 100%, 42 device pixels at 125% and 50 at 150%, as measured on the C# hotkey task menu
+/// (#1436); a fixed 34 was 51 at 150%. The same on every platform, so 100% is 34 everywhere.
+fn full_item_height(scale: f32) -> f32 {
+    16.0 + crate::layout_round::round_up(13.0 * 2724.0 / 2048.0, scale)
+}
+
 /// The height of a menu row: items, or separators.
 fn entry_height(entry: &FlyoutEntry, style: Style, d: &sharex_theme::Density) -> f32 {
     entry_height_with(entry, style, d, 1.0, &|v| v)
@@ -1770,8 +1785,8 @@ fn entry_height_with(entry: &FlyoutEntry, style: Style, d: &sharex_theme::Densit
         FlyoutEntry::Separator if style.full => len(full_margin) + len(line),
         FlyoutEntry::Separator if style.plain_separators => len(line),
         FlyoutEntry::Separator => len(d.menu_separator_margin.top) + len(line) + len(d.menu_separator_margin.bottom),
-        _ if style.menu_flyout => len(34.0) + 2.0 * len(FLYOUT_ITEM_MARGIN.1),
-        _ if style.full => len(34.0),
+        _ if style.menu_flyout => len(full_item_height(scale)) + 2.0 * len(FLYOUT_ITEM_MARGIN.1),
+        _ if style.full => len(full_item_height(scale)),
         _ => len(d.menu_item_height),
     }
 }
@@ -1843,7 +1858,7 @@ fn measure_menu(entries: &[FlyoutEntry], style: Style, trim_toggle: bool, scale:
     let width_of = |s: &str, size: f32, weight: FontWeight| -> f32 { shaper.width(s, &gpui::Font { weight, ..crate::fonts::font(theme.font_family) }, size) };
     let content_width_of = |s: &str, size: f32, weight: FontWeight| -> f32 { shaper.width(s, &gpui::Font { weight, ..crate::fonts::font(theme.content_font_family) }, size) };
     let any_children = entries.iter().any(|e| matches!(e, FlyoutEntry::Item(i) if i.children.is_some()));
-    let any_toggles = entries.iter().any(|e| matches!(e, FlyoutEntry::Item(i) if i.toggle != Toggle::None));
+    let any_toggles = any_checked(entries);
     // The header column is as wide as the widest header, and the input gesture column, which the items share
     // (`SharedSizeGroup="MenuItemIGT"`), as wide as the widest gesture.
     let header = entries
@@ -1871,7 +1886,9 @@ fn measure_menu(entries: &[FlyoutEntry], style: Style, trim_toggle: bool, scale:
         (false, true) => (FLYOUT_ITEM_MARGIN.0, FLYOUT_ITEM_MARGIN.0),
         (false, false) => (d.menu_padding.left, d.menu_padding.right),
     };
-    let width = menu_width(content, sides, 2.0 + padding + toggle + icon + 24.0 + chevron + 2.0, scale);
+    // The 1px border on each side; nothing after the chevron column but the padding (a stray 2px here made the Quick
+    // task menu's window 2-3 device pixels wider than the menu drawn in it, #1436).
+    let width = menu_width(content, sides, 2.0 + padding + toggle + icon + 24.0 + chevron, scale);
     let height = 2.0 + presenter.top + presenter.bottom + 8.0 + entries.iter().map(|e| entry_height(e, style, d)).sum::<f32>();
     gpui::size(px(width), px(height))
 }
@@ -2021,6 +2038,8 @@ mod tests {
         assert_eq!((entry_height(&item, full, &d), entry_height(&sep, full, &d)), (34.0, 2.0));
         assert_eq!((entry_height(&item, flyout, &d), entry_height(&sep, flyout, &d)), (38.0, 9.0));
         assert_eq!(entry_height(&sep, plain, &d), 1.0);
+        // A plain `ContextMenu` row in device pixels at 100%, 125% and 150%, as the C# hotkey task menu's (#1436).
+        assert_eq!([1.0f32, 1.25, 1.5].map(|s| (full_item_height(s) * s * 1000.0).round() / 1000.0), [34.0, 42.0, 50.0]);
         assert_eq!((compact.padding(&d), compact.side_space(&d)), (d.menu_padding, d.menu_padding.left + d.menu_padding.right));
         assert_eq!((flyout.padding(&d), flyout.side_space(&d)), (sharex_theme::Thickness::all(0.0), 12.0));
         let p = Palette::dark();

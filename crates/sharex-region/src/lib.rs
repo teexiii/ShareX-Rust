@@ -13,7 +13,7 @@ pub mod selection;
 mod transparent;
 
 pub use transparent::select_transparent_region;
-pub use overlay::{displays_are_x_screens, image_scale, layer_shell_unsupported, match_displays, overlay_bounds, overlay_style, overlay_window_kind, overlay_window_options, session_is_wayland, OverlayStyle};
+pub use overlay::{displays_are_x_screens, image_scale, layer_shell_unsupported, match_displays, match_monitors, overlay_bounds, overlay_open_order, overlay_style, overlay_takes_keys, overlay_window_kind, overlay_window_options, session_is_wayland, OverlayStyle};
 
 use gpui::{
     canvas, div, point, px, size, AnyWindowHandle, App, AppContext, Bounds, Context, Corners, CursorStyle,
@@ -2059,7 +2059,8 @@ fn start_with(
 ) -> anyhow::Result<()> {
     // The pointer as the capture read it (Hyprland), else as the platform tells it now; read once.
     let pointer = screenshot.pointer();
-    let Screenshot { image, origin, monitors, windows, .. } = screenshot;
+    let Screenshot { image, origin, mut monitors, windows, .. } = screenshot;
+    overlay::monitors_in_gpui_units(&mut monitors, cx);
     let tiles = surface::tiles(&image);
     sharex_capture::profile::mark("region: tiles");
     let mut editor = Editor::new(image, editor_options);
@@ -2146,20 +2147,12 @@ fn start_with(
     });
 
     let displays = cx.displays();
-    let display_rects: Vec<(f32, f32, f32, f32)> = displays
-        .iter()
-        .map(|d| {
-            let b = d.bounds();
-            (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height))
-        })
-        .collect();
-    let monitor_rects: Vec<(f32, f32, f32, f32)> = monitors.iter().map(|m| m.logical).collect();
-    let matched = match_displays(&monitor_rects, &display_rects);
+    let matched = match_monitors(&monitors, &displays);
     let wayland = session_is_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref());
     let mut style = overlay_style(std::env::consts::OS, wayland);
     let x_screens = displays_are_x_screens(std::env::consts::OS, wayland);
-    let single_monitor = monitors.len() == 1;
-    for (index, monitor) in monitors.iter().enumerate() {
+    for (position, index) in overlay_open_order(style, monitors.len(), cursor_monitor).into_iter().enumerate() {
+        let monitor = &monitors[index];
         let display = matched[index].map(|i| &displays[i]);
         let bounds = overlay_bounds(monitor.logical, display.map(|d| d.bounds()), x_screens);
         // Layer surfaces: the output's logical size (`monitor.logical`, never 0x0). GPUI's `wl_output` bounds use
@@ -2171,13 +2164,15 @@ fn start_with(
         let display_id = display.map(|d| d.id());
         let focus = index == cursor_monitor;
         let open = |style: OverlayStyle, cx: &mut App| -> anyhow::Result<WindowHandle<RegionCapture>> {
-            let options = overlay_window_options(style, if style == OverlayStyle::LayerShell { layer_bounds } else { bounds }, display_id, focus, single_monitor);
+            let options = overlay_window_options(style, if style == OverlayStyle::LayerShell { layer_bounds } else { bounds }, display_id, focus);
             let state_for_window = state.clone();
             sharex_capture::without_open_animation(|| {
                 cx.open_window(options, move |window, cx| {
+                    if overlay_takes_keys(style, focus) {
+                        let handle = state_for_window.read(cx).focus.clone();
+                        window.focus(&handle, cx);
+                    }
                     if focus {
-                        let focus = state_for_window.read(cx).focus.clone();
-                        window.focus(&focus, cx);
                         // X11: an override-redirect overlay gets no keyboard from the window manager (Escape).
                         let keyboard = sharex_ui::native::take_overlay_keyboard(window);
                         state_for_window.update(cx, |s, _| s.keyboard = keyboard);
@@ -2187,7 +2182,7 @@ fn start_with(
             })
         };
         let opened = match open(style, cx) {
-            Err(e) if style == OverlayStyle::LayerShell && index == 0 && layer_shell_unsupported(&e) => {
+            Err(e) if style == OverlayStyle::LayerShell && position == 0 && layer_shell_unsupported(&e) => {
                 // A compositor without wlr-layer-shell (GNOME): every overlay becomes a normal window, so the
                 // capture is never half layer-shell and half toplevel.
                 eprintln!("layer-shell overlay unavailable ({e}); falling back to normal windows");

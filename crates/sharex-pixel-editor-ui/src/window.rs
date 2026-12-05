@@ -52,6 +52,8 @@ pub struct PixelEditorWindow {
     /// full screen, kept as they change (`QueueWindowPlacementSave`), so the settings can be saved without the window
     /// (on quit) and whatever GPUI reports for a maximized window on each system.
     placement: Tracked,
+    /// X11: the frame positions that place GPUI's restore rectangle (#803).
+    frames: sharex_ui::window_place::NormalFrames,
     /// The title last given to the system's window (`UpdateTitle`).
     native_title: String,
     pub(crate) focus: FocusHandle,
@@ -143,11 +145,10 @@ impl Reported {
 /// each backend reports exactly:
 /// - Windows reports the restore rectangle (`GetWindowPlacement`) in every state, maximized and minimized included;
 /// - a window that isn't maximized is at its normal placement;
-/// - otherwise (X11 reports a maximized window's current bounds and has no restore rectangle; macOS reports a zoomed
-///   window as windowed) the last normal placement seen stays.
+/// - otherwise (macOS reports a zoomed window as windowed) the last normal placement seen stays.
 ///
-/// X11's backend reports geometry and the maximized state separately and doesn't report state changes at all, so a
-/// window maximized or minimized just before it closes can still save its maximized bounds there (#803).
+/// X11 doesn't come here: [`PixelEditorWindow::track_placement`] takes the frame's position while the window is normal
+/// and, once it is maximized, GPUI's restore rectangle (`sharex_ui::window_place::x11_normal`, #803).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Tracked {
     pub normal: Option<Rect>,
@@ -210,7 +211,8 @@ pub(crate) fn open(services: PixelEditorServices, cx: &mut App) -> anyhow::Resul
     let place = placement::placement(file.editor.remember_window_state, &file.window_state, (pm::WINDOW_WIDTH, pm::WINDOW_HEIGHT), &bounds, target);
     let screen = place.screen.map(|i| screens[i].target);
     let display_id = screen.and_then(|s| s.display);
-    let window_size = size(px(place.width), px(place.height));
+    // On Linux the window draws its frame around the client area the settings keep (`own_frame`).
+    let window_size = sharex_ui::own_frame::outer_size(size(px(place.width), px(place.height)));
     let bounds = match (place.origin, screen) {
         // `WindowStartupLocation.Manual` at the remembered position: put there before the map on X11.
         (Some((x, y)), _) => sharex_ui::window_place::opens_at_saved_position((x as i32, y as i32), window_size, cx),
@@ -218,7 +220,7 @@ pub(crate) fn open(services: PixelEditorServices, cx: &mut App) -> anyhow::Resul
         (None, None) => sharex_ui::window_place::centered_with_own_title_bar(None, window_size, cx),
     };
     let title = SharedString::from(tr(s::Window_Title));
-    let options = WindowOptions {
+    let mut options = WindowOptions {
         window_bounds: Some(if place.maximized { sharex_ui::window_place::maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
         titlebar: Some(TitlebarOptions { title: Some(title.clone()), appears_transparent: true, traffic_light_position: None }),
         window_min_size: Some(size(px(pm::WINDOW_MIN_WIDTH), px(pm::WINDOW_MIN_HEIGHT))),
@@ -226,6 +228,7 @@ pub(crate) fn open(services: PixelEditorServices, cx: &mut App) -> anyhow::Resul
         display_id,
         ..Default::default()
     };
+    sharex_ui::own_frame::apply(&mut options);
     cx.open_window(options, move |window, cx| {
         window.set_window_title(&title);
         // Its text boxes' Cut, Copy and Paste flyout is `PhotoEditorTheme`'s, as the Photo editor's.
@@ -241,6 +244,7 @@ pub(crate) fn open(services: PixelEditorServices, cx: &mut App) -> anyhow::Resul
             tools: ToolManager::new(),
             panels_hidden: false,
             placement: Tracked::default(),
+            frames: Default::default(),
             native_title: title.to_string(),
             focus: cx.focus_handle(),
             start: Default::default(),
@@ -457,11 +461,29 @@ impl PixelEditorWindow {
     }
 
     pub(crate) fn track_placement(&mut self, window: &Window) {
+        // X11: the frame's position and the client size while normal, then GPUI's restore rectangle placed with the
+        // frame positions seen (#803).
+        if let Some(normal) = sharex_ui::window_place::x11_normal(window, &mut self.frames) {
+            use sharex_ui::window_place::X11Normal;
+            if let X11Normal::Now((x, y), size) | X11Normal::Restore((x, y), size) = normal {
+                // The client area's size, without the frame the window draws on Linux (`own_frame`).
+                let size = sharex_ui::own_frame::client_size(size);
+                self.placement.normal = Some((x as f32, y as f32, f32::from(size.width), f32::from(size.height)));
+            }
+            // Full screen leaves the maximized flag as it was.
+            self.placement.full_screen = window.is_fullscreen();
+            if !self.placement.full_screen {
+                self.placement.maximized = sharex_ui::window_place::is_maximized(window);
+            }
+            return;
+        }
         // `Position` is the frame's top left corner; GPUI's origin is the client area's on X11 (#1243).
         let frame = sharex_ui::window_place::remembered_position(window).map(|(x, y)| (x as f32, y as f32));
         let rect = |b: Bounds<gpui::Pixels>| {
             let (x, y) = frame.unwrap_or((f32::from(b.origin.x), f32::from(b.origin.y)));
-            (x, y, f32::from(b.size.width), f32::from(b.size.height))
+            // The client area's size, without the frame the window draws on Linux (`own_frame`).
+            let size = sharex_ui::own_frame::client_size(b.size);
+            (x, y, f32::from(size.width), f32::from(size.height))
         };
         let bounds = match window.window_bounds() {
             WindowBounds::Windowed(b) => ReportedBounds::Windowed(rect(b)),
@@ -552,7 +574,8 @@ impl PixelEditorWindow {
     /// the buttons drags the window.
     fn title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let maximized = window.is_maximized();
-        let drag = || div().h_full().window_control_area(WindowControlArea::Drag);
+        // Each part that moves the window (`WindowDecorationsElementRole.TitleBar`); on Linux the window moves it itself.
+        let drag = || sharex_ui::own_frame::drag_area(div().h_full());
         let icon_image = self.title_icon(window);
         let left = div()
             .flex_1()
@@ -582,8 +605,8 @@ impl PixelEditorWindow {
             .px(px(m::TITLE_TEXT_MARGIN))
             .flex()
             .items_center()
-            .window_control_area(WindowControlArea::Drag)
             .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(hsla(c::TEXT_DIM)).child(self.title_text()));
+        let title = sharex_ui::own_frame::drag_area(title);
         // `CommandRegistry.GetGesture("help.commandPalette")`: a saved shortcut, none when it was taken away, else the
         // default.
         let gesture = crate::commands::gesture_of("help.commandPalette", &self.editor.settings);
@@ -1088,13 +1111,16 @@ impl Render for PixelEditorWindow {
             .children(self.menu_layer(cx))
             .children(dock_view::dock_menu_layer(self, cx))
             .children(self.palette_layer(window, cx))
-            .children(self.busy_layer(editor_palette.accent, line_height, f32::from(window.viewport_size().height), scale))
+            .children(self.busy_layer(editor_palette.accent, line_height, f32::from(sharex_ui::own_frame::content_size(window).height), scale))
             // Where the system can't disable the window under a dialog, a layer takes its clicks.
             .children(sharex_photo_editor_ui::dialogs::owner_blocker(window.window_handle(), cx));
         // The brush previews no longer drawn leave the GPU.
         self.options_bar.previews.end_frame(window);
         self.thumbs.end_frame(window);
-        root
+        // The frame the window draws on Linux (`own_frame`), its grips idle while a dialog blocks the window.
+        let handle = window.window_handle();
+        let resizable = !(sharex_photo_editor_ui::dialogs::blocks(handle, cx) || sharex_ui::message_box::blocks(handle, cx));
+        sharex_ui::own_frame::frame(window, resizable, root)
     }
 }
 
