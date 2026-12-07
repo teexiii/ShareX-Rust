@@ -77,6 +77,7 @@ pub fn start_stop(task: TaskSettings, cx: &mut App) {
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
+        crate::platform::note_opened_without_focus(window, cx);
         window.set_window_title(&title);
         cx.new(|cx| ScrollingCaptureWindow::new(task, window, cx))
     });
@@ -469,7 +470,7 @@ impl ScrollingCaptureWindow {
             let tiles = match &result {
                 Some(image) => {
                     let image = image.clone();
-                    Some(cx.background_executor().spawn(async move { tiles(&image) }).await)
+                    sharex_ui::large_stack::spawn("scrolling-capture-tiles", move || tiles(&image)).await.map_err(|e| log::error!("{e}")).ok()
                 }
                 None => None,
             };

@@ -187,7 +187,7 @@ pub trait ToolbarHost: 'static + Sized {
     }
     /// Uses the toolbar item with this hotkey, if there is one (`TrySelectToolForToolbarHotkey`).
     fn try_toolbar_hotkey(&mut self, keystroke: &gpui::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let kind = self.toolbar_layout().item_for_key(&keystroke.key, (&keystroke.modifiers).into()).map(|i| i.kind);
+        let kind = self.toolbar_layout().item_for_keystroke_on(&keystroke.key, &keystroke.modifiers, cfg!(target_os = "macos")).map(|i| i.kind);
         match kind {
             Some(kind) => {
                 self.execute_item(kind, window, cx);
@@ -582,7 +582,9 @@ pub fn options_toolbar<H: ToolbarHost>(host: &H, viewport: gpui::Size<gpui::Pixe
                 div()
                     .text_size(px(12.0))
                     .text_color(hsla(p.text_secondary))
-                    .font_family(SharedString::from(family.clone()))
+                    .when(sharex_render::text::family_draws_own_name(&family), |d| {
+                        d.font_family(SharedString::from(family.clone()))
+                    })
                     .mr(px(6.0))
                     .overflow_hidden()
                     .whitespace_nowrap()

@@ -31,6 +31,13 @@ use crate::annotation_layers::{AnnotationLayers, EffectTextures, LayerTarget, La
 use crate::scroll_bars::{Axis, Bar, Part, ScrollPress};
 const ZOOM_LEVELS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
 
+/// The zoom at which an image of `image_w` x `image_h` fits a window of `viewport_w` x `viewport_h` less the canvas
+/// margin, at most 100%: an image that fits is not magnified.
+fn fit_zoom(viewport_w: f32, viewport_h: f32, image_w: f32, image_h: f32) -> f32 {
+    let (w, h) = (viewport_w - 2.0 * CANVAS_MARGIN, viewport_h - 2.0 * CANVAS_MARGIN);
+    (w / image_w).min(h / image_h).min(1.0)
+}
+
 /// How the editor is hosted.
 #[derive(Clone)]
 pub struct EditorConfig {
@@ -152,6 +159,9 @@ pub struct EditorView {
     renderer: Renderer,
     pub(crate) focus: FocusHandle,
     pub(crate) zoom: f32,
+    /// "Zoom to fit on open" is on and the image just opened has not been fitted yet: the first frame with a canvas
+    /// size does it (`QueueZoomToFitOnOpenIfNeeded`).
+    zoom_to_fit_pending: bool,
     /// Scroll offset into the zoomed content, in logical pixels.
     pub(crate) scroll: Point<f32>,
     tiles: Vec<ImageTile>,
@@ -159,6 +169,8 @@ pub struct EditorView {
     layers: AnnotationLayers,
     effect_textures: EffectTextures,
     pub(crate) layer_dirty: bool,
+    /// Where the canvas was when the annotation layers last followed it.
+    layer_placement: Option<Placement>,
     pub(crate) stale: Vec<Arc<RenderImage>>,
     pub(crate) popup: Option<Popup>,
     pointer_down: bool,
@@ -228,7 +240,7 @@ pub(crate) enum InsertPlacement {
 }
 
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Placement {
     pub(crate) host: Bounds<Pixels>,
     pub(crate) origin: Point<Pixels>,
@@ -261,6 +273,7 @@ impl EditorView {
         editor.set_cursor_images(Box::new(crate::cursors::cursor_image));
         // Where the wallpaper lookup is slow (Linux), start it now so it is ready when picked (`MainViewModel`).
         sharex_capture::prewarm_desktop_wallpaper();
+        let zoom_to_fit_pending = editor.options.zoom_to_fit_on_open;
         Self {
             toolbar_layout,
             editor,
@@ -270,12 +283,14 @@ impl EditorView {
             renderer: Renderer::new(),
             focus: cx.focus_handle(),
             zoom: 1.0,
+            zoom_to_fit_pending,
             scroll: Point::default(),
             tiles: Vec::new(),
             tiles_key: 0,
             layers: AnnotationLayers::default(),
             effect_textures: EffectTextures::default(),
             layer_dirty: true,
+            layer_placement: None,
             stale: Vec::new(),
             popup: None,
             color_picker: None,
@@ -396,13 +411,31 @@ impl EditorView {
 
     pub fn zoom_to_fit(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = window.viewport_size();
-        let w = f32::from(viewport.width) - 2.0 * CANVAS_MARGIN;
-        let h = f32::from(viewport.height) - 2.0 * CANVAS_MARGIN;
         let (iw, ih) = (self.editor.document.width() as f32, self.editor.document.height() as f32);
-        let zoom = (w / iw).min(h / ih).min(1.0);
-        self.zoom = zoom;
+        self.zoom = fit_zoom(f32::from(viewport.width), f32::from(viewport.height), iw, ih);
         self.layer_dirty = true;
         cx.notify();
+    }
+
+    /// "Zoom to fit on open": once the canvas has a size, an image that does not fit it is zoomed to fit, once
+    /// (`TryApplyPendingZoomToFitOnOpen`; an image that fits stays at 100%, it is not magnified).
+    fn apply_pending_zoom_to_fit(&mut self, window: &Window) {
+        if !self.zoom_to_fit_pending {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let (w, h) = (f32::from(viewport.width) - 2.0 * CANVAS_MARGIN, f32::from(viewport.height) - 2.0 * CANVAS_MARGIN);
+        // The window has no size yet: the next frame tries again.
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        self.zoom_to_fit_pending = false;
+        let (iw, ih) = (self.editor.document.width() as f32, self.editor.document.height() as f32);
+        let zoom = fit_zoom(f32::from(viewport.width), f32::from(viewport.height), iw, ih);
+        if zoom < self.zoom {
+            self.zoom = zoom;
+            self.layer_dirty = true;
+        }
     }
 
     fn step_zoom(&mut self, up: bool, anchor: Option<Point<Pixels>>, cx: &mut Context<Self>) {
@@ -1347,6 +1380,7 @@ impl EditorView {
         self.editor.set_tool(tool);
         self.file_path = path;
         self.zoom = 1.0;
+        self.zoom_to_fit_pending = self.editor.options.zoom_to_fit_on_open;
         self.scroll = Point::default();
         self.layer_dirty = true;
         window.set_window_title(&self.title());
@@ -1362,6 +1396,20 @@ impl EditorView {
             self.tiles = surface::tiles(&self.editor.document.image);
             self.tiles_key = key;
             self.layer_dirty = true;
+        }
+    }
+
+    /// Marks the annotation layers for drawing again when the canvas has moved since they were drawn: they are placed
+    /// in window coordinates, and a side panel's transition moves the canvas on every frame (#1516).
+    fn follow_canvas(&mut self, pl: Placement) {
+        if self.layer_placement.replace(pl) == Some(pl) {
+            return;
+        }
+        self.layer_dirty = true;
+        // While a text is typed or a shape is dragged, the other shapes' layers are kept by a key that leaves the
+        // window position out.
+        if self.editor.editing_text().is_some() || self.editor.interacting_id().is_some() {
+            self.layers.clear(&mut self.stale);
         }
     }
 
@@ -1597,7 +1645,7 @@ impl EditorView {
             .chevron_margin(8.0, 4.0)
             .min_width(80.0)
             .open(zoom_open)
-            .tooltip(tr(s::EditorView_ZoomCtrlWheel))
+            .tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_ZoomCtrlWheel)).into_owned())
             .on_click(cx.listener(|v, _, _, cx| {
                 v.popup = if v.popup == Some(Popup::Zoom) { None } else { Some(Popup::Zoom) };
                 cx.notify();
@@ -1695,13 +1743,13 @@ impl EditorView {
             .child(zoom)
             .child(div().mx(px(4.0)).h(px(38.0)).child(v_separator(&p).h(px(38.0))))
             .children(self.shows_task_buttons().then(|| task_buttons(self.task.is_some(), cx)))
-            .child(IconButton::new("copy", sharex_icons::app::CLIPBOARD).tooltip(tr(s::EditorView_CopyimagetoclipboardCtrlC)).on_click(cx.listener(|v, _, window, cx| v.copy_to_clipboard(window, cx))))
-            .child(IconButton::new("save", sharex_icons::app::SAVE).tooltip(tr(s::EditorView_SaveimageCtrlS)).on_click(cx.listener(|v, _, window, cx| v.save(false, window, cx))))
-            .child(IconButton::new("save-as", sharex_icons::app::SAVE_AS).tooltip(tr(s::EditorView_SaveimageasEllipsisCtrlShiftS)).on_click(cx.listener(|v, _, window, cx| v.save(true, window, cx))))
+            .child(IconButton::new("copy", sharex_icons::app::CLIPBOARD).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_CopyimagetoclipboardCtrlC)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.copy_to_clipboard(window, cx))))
+            .child(IconButton::new("save", sharex_icons::app::SAVE).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_SaveimageCtrlS)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.save(false, window, cx))))
+            .child(IconButton::new("save-as", sharex_icons::app::SAVE_AS).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_SaveimageasEllipsisCtrlShiftS)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.save(true, window, cx))))
             // Pin, print and upload are the host's (disabled in the standalone editor, as in ShareX).
-            .child(IconButton::new("pin", sharex_icons::app::PIN).disabled(self.config.services.pin.is_none()).tooltip(tr(s::EditorView_PinimagetoscreenCtrlP)).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Pin, window, cx))))
-            .child(IconButton::new("print", sharex_icons::app::PRINTER).disabled(self.config.services.print.is_none()).tooltip(tr(s::EditorView_PrintimageEllipsisCtrlShiftP)).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Print, window, cx))))
-            .child(IconButton::new("upload", sharex_icons::app::CLOUD_UPLOAD).disabled(self.config.services.upload.is_none()).tooltip(tr(s::EditorView_UploadimageCtrlU)).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Upload, window, cx))))
+            .child(IconButton::new("pin", sharex_icons::app::PIN).disabled(self.config.services.pin.is_none()).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_PinimagetoscreenCtrlP)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Pin, window, cx))))
+            .child(IconButton::new("print", sharex_icons::app::PRINTER).disabled(self.config.services.print.is_none()).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_PrintimageEllipsisCtrlShiftP)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Print, window, cx))))
+            .child(IconButton::new("upload", sharex_icons::app::CLOUD_UPLOAD).disabled(self.config.services.upload.is_none()).tooltip(sharex_ui::keys::shortcut_text(tr(s::EditorView_UploadimageCtrlU)).into_owned()).on_click(cx.listener(|v, _, window, cx| v.hand_to_host(crate::file_menu::HostAction::Upload, window, cx))))
     }
 }
 
@@ -1835,10 +1883,10 @@ impl ToolbarHost for EditorView {
         let v3 = view.clone();
         let v4 = view.clone();
         let mut entries = vec![
-            MenuEntry::item(Some(sharex_icons::app::FILE_ADD), tr(s::AnnotationToolbar_NewEllipsis), Some("Ctrl+N"), move |w, cx| {
+            MenuEntry::item(Some(sharex_icons::app::FILE_ADD), tr(s::AnnotationToolbar_NewEllipsis), Some(&sharex_ui::keys::shortcut_text("Ctrl+N")), move |w, cx| {
                 v4.update(cx, |v, cx| v.open_new_image_dialog(w, cx))
             }),
-            MenuEntry::item(Some(sharex_icons::app::FOLDER_OPEN), tr(s::AnnotationToolbar_OpenEllipsis), Some("Ctrl+O"), move |w, cx| {
+            MenuEntry::item(Some(sharex_icons::app::FOLDER_OPEN), tr(s::AnnotationToolbar_OpenEllipsis), Some(&sharex_ui::keys::shortcut_text("Ctrl+O")), move |w, cx| {
                 v1.update(cx, |v, cx| v.open(w, cx))
             }),
         ];
@@ -1871,10 +1919,10 @@ impl ToolbarHost for EditorView {
         }
         entries.extend([
             MenuEntry::Separator,
-            MenuEntry::item(Some(sharex_icons::app::SAVE), tr(s::AnnotationToolbar_Save), Some("Ctrl+S"), move |w, cx| {
+            MenuEntry::item(Some(sharex_icons::app::SAVE), tr(s::AnnotationToolbar_Save), Some(&sharex_ui::keys::shortcut_text("Ctrl+S")), move |w, cx| {
                 v2.update(cx, |v, cx| v.save(false, w, cx))
             }),
-            MenuEntry::item(Some(sharex_icons::app::SAVE_AS), tr(s::AnnotationToolbar_SaveasEllipsis), Some("Ctrl+Shift+S"), move |w, cx| {
+            MenuEntry::item(Some(sharex_icons::app::SAVE_AS), tr(s::AnnotationToolbar_SaveasEllipsis), Some(&sharex_ui::keys::shortcut_text("Ctrl+Shift+S")), move |w, cx| {
                 v3.update(cx, |v, cx| v.save(true, w, cx))
             }),
             MenuEntry::Separator,
@@ -1904,8 +1952,10 @@ impl Render for EditorView {
         if self.anim.background.animating() || self.anim.effect_panel.animating() || self.anim.browser.animating() || self.anim.toolbars.animating() {
             window.request_animation_frame();
         }
+        self.apply_pending_zoom_to_fit(window);
         let pl = self.layout(window);
         self.ensure_tiles();
+        self.follow_canvas(pl);
         self.ensure_layer(pl, window);
         surface::drop_images(window, self.stale.drain(..));
 
@@ -2378,5 +2428,389 @@ impl EditorView {
         let (right, bottom) = (a.start.x + w, a.start.y + h);
         let changes = self.editor.expand_canvas_live(right, bottom);
         self.apply(changes, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::VisualTestContext;
+    use sharex_annotate::Point as P;
+    use std::time::Duration;
+
+    fn draw_frame(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// An editor with one rectangle drawn on its image, and, with `typing`, a text being typed.
+    fn editor(typing: bool, cx: &mut gpui::TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui::component::init(cx);
+            Theme::init(cx, sharex_theme::ThemeKind::Dark);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let image = image::RgbaImage::from_pixel(400, 300, image::Rgba([255, 255, 255, 255]));
+            EditorView::new(image, EditorOptions::default(), EditorConfig::default(), cx)
+        });
+        view.update_in(cx, |v, window, cx| {
+            v.editor.set_tool(EditorTool::Rectangle);
+            v.editor.press(P::new(50.0, 50.0), Modifiers::default());
+            v.editor.drag(P::new(150.0, 120.0), Modifiers::default());
+            v.editor.release(P::new(150.0, 120.0), Modifiers::default());
+            if typing {
+                v.editor.set_tool(EditorTool::Text);
+                v.editor.press(P::new(200.0, 200.0), Modifiers::default());
+                v.editor.release(P::new(200.0, 200.0), Modifiers::default());
+                assert!(v.editor.editing_text().is_some());
+            }
+            v.layer_dirty = true;
+            window.refresh();
+            cx.notify();
+        });
+        draw_frame(cx);
+        (view, cx)
+    }
+
+    /// Where the annotations' layer is painted, from the image's corner.
+    fn layer_offset(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> (f32, f32, f32) {
+        view.update(cx, |v, _| {
+            let layer = v.layers.below_bounds().expect("the annotations have a layer");
+            let origin = v.placement.origin;
+            (f32::from(layer.origin.x - origin.x), f32::from(layer.origin.y - origin.y), f32::from(origin.x))
+        })
+    }
+
+    /// Steps the running transition to its end, checking on every frame that the layer is where it was on the image.
+    /// Returns how far the image moved.
+    fn follow(
+        view: &Entity<EditorView>,
+        cx: &mut VisualTestContext,
+        before: (f32, f32, f32),
+        transition: fn(&mut PanelTransitions) -> &mut crate::transition::Transition,
+    ) -> f32 {
+        // The frame that sees the panel flip starts the transition.
+        cx.update(|window, _| window.refresh());
+        draw_frame(cx);
+        let mut positions = 0;
+        let mut last = before.2;
+        for step in 0..6 {
+            view.update(cx, |v, cx| {
+                transition(&mut v.anim).age(Duration::from_millis(55));
+                cx.notify();
+            });
+            draw_frame(cx);
+            let now = layer_offset(view, cx);
+            assert!((now.0 - before.0).abs() <= 1.0 && (now.1 - before.1).abs() <= 1.0, "step {step}: {before:?} {now:?}");
+            if (now.2 - last).abs() > 0.5 {
+                positions += 1;
+            }
+            last = now.2;
+        }
+        assert!(positions >= 3, "the canvas moved over several frames, not {positions}");
+        // At rest the same placement marks nothing.
+        view.update_in(cx, |v, window, _| {
+            assert!(!transition(&mut v.anim).animating());
+            assert!(!v.layer_dirty);
+            let pl = v.layout(window);
+            v.follow_canvas(pl);
+            assert!(!v.layer_dirty, "an idle frame marks the layer");
+        });
+        last - before.2
+    }
+
+    #[gpui::test]
+    fn the_annotations_follow_the_canvas_while_the_background_panel_moves(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        for _open_then_close in 0..2 {
+            let before = layer_offset(&view, cx);
+            view.update(cx, |v, cx| v.toggle_background_panel(cx));
+            assert!(follow(&view, cx, before, |a| &mut a.background).abs() > 50.0);
+        }
+    }
+
+    #[gpui::test]
+    fn the_annotations_follow_the_canvas_while_the_effect_panel_moves(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        let before = layer_offset(&view, cx);
+        let effect = sharex_imaging::effects::catalog().iter().find(|d| !d.immediate).expect("an effect with a panel");
+        // The effect's preview runs on a thread of its own: let the test scheduler wait for it instead of finding it
+        // active mid-test.
+        cx.executor().allow_parking();
+        view.update_in(cx, |v, window, cx| v.choose_effect(effect, window, cx));
+        cx.run_until_parked();
+        assert!(follow(&view, cx, before, |a| &mut a.effect_panel) < -50.0);
+        let before = layer_offset(&view, cx);
+        view.update_in(cx, |v, window, cx| v.cancel_effect(window, cx));
+        assert!(follow(&view, cx, before, |a| &mut a.effect_panel) > 50.0);
+    }
+
+    #[gpui::test]
+    fn the_other_shapes_follow_the_canvas_while_a_text_is_typed(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(true, cx);
+        let before = layer_offset(&view, cx);
+        view.update(cx, |v, cx| v.toggle_background_panel(cx));
+        follow(&view, cx, before, |a| &mut a.background);
+        // A window resize moves the canvas by whole pixels, which leaves the cached layers' keys the same.
+        let before = layer_offset(&view, cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        cx.simulate_resize(size(viewport.width - px(200.0), viewport.height));
+        draw_frame(cx);
+        let now = layer_offset(&view, cx);
+        assert!(now.2 < before.2 - 50.0, "the canvas moved: {before:?} {now:?}");
+        assert!((now.0 - before.0).abs() <= 1.0 && (now.1 - before.1).abs() <= 1.0, "{before:?} {now:?}");
+        assert!(view.update(cx, |v, _| v.editor.editing_text().is_some()));
+    }
+
+    #[gpui::test]
+    fn the_other_shapes_follow_the_canvas_while_a_shape_is_dragged(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        view.update(cx, |v, cx| {
+            // A second rectangle, pressed on its edge and moved, not released.
+            v.editor.set_tool(EditorTool::Rectangle);
+            v.editor.press(P::new(200.0, 150.0), Modifiers::default());
+            v.editor.drag(P::new(300.0, 220.0), Modifiers::default());
+            v.editor.release(P::new(300.0, 220.0), Modifiers::default());
+            v.editor.set_tool(EditorTool::Select);
+            v.editor.press(P::new(200.0, 185.0), Modifiers::default());
+            v.editor.drag(P::new(210.0, 195.0), Modifiers::default());
+            assert!(v.editor.interacting_id().is_some() && v.editor.interaction_changed());
+            v.layer_dirty = true;
+            cx.notify();
+        });
+        draw_frame(cx);
+        // The layer under the dragged shape holds the first rectangle.
+        let before = layer_offset(&view, cx);
+        view.update(cx, |v, cx| v.toggle_background_panel(cx));
+        follow(&view, cx, before, |a| &mut a.background);
+        // A window resize moves the canvas by whole pixels, which leaves the cached layers' keys the same.
+        let before = layer_offset(&view, cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        cx.simulate_resize(size(viewport.width - px(200.0), viewport.height));
+        draw_frame(cx);
+        let now = layer_offset(&view, cx);
+        assert!(now.2 < before.2 - 50.0, "the canvas moved: {before:?} {now:?}");
+        assert!((now.0 - before.0).abs() <= 1.0 && (now.1 - before.1).abs() <= 1.0, "{before:?} {now:?}");
+        assert!(view.update(cx, |v, _| v.editor.interacting_id().is_some()));
+    }
+
+    /// Two overlapping filled rectangles, red under blue, on the editor's image (the red one is the rectangle
+    /// `editor()` drew; the blue one is drawn from outside it so that the press does not pick the red one).
+    fn red_under_blue(cx: &mut VisualTestContext, view: &Entity<EditorView>) -> (uuid::Uuid, uuid::Uuid) {
+        view.update(cx, |v, cx| {
+            v.editor.set_tool(EditorTool::Rectangle);
+            let red = v.editor.document.annotations[0].id;
+            v.editor.select(Some(red));
+            v.editor.modify_selected(|a| a.fill_color = sharex_theme::Rgba8::argb(0xFFFF0000));
+            v.editor.press(P::new(180.0, 150.0), Modifiers::default());
+            v.editor.drag(P::new(100.0, 80.0), Modifiers::default());
+            v.editor.release(P::new(100.0, 80.0), Modifiers::default());
+            let blue = v.editor.document.annotations[1].id;
+            v.editor.modify_selected(|a| a.fill_color = sharex_theme::Rgba8::argb(0xFF0000FF));
+            v.editor.set_tool(EditorTool::Select);
+            v.layer_dirty = true;
+            cx.notify();
+            (red, blue)
+        })
+    }
+
+    /// The colour the drawn annotations have where the rectangles overlap (image pixel 120, 100), after a frame.
+    fn overlap_color(cx: &mut VisualTestContext, view: &Entity<EditorView>) -> [u8; 4] {
+        draw_frame(cx);
+        view.update(cx, |v, _| {
+            let at = v.placement.to_window(P::new(120.0, 100.0));
+            v.layers.below_color_at(at).expect("the overlap is in the layer")
+        })
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    fn press_key(cx: &mut VisualTestContext, view: &Entity<EditorView>, key: &'static str) {
+        let event = KeyDownEvent { keystroke: gpui::Keystroke::parse(key).unwrap(), is_held: false, prefer_character_input: false };
+        view.update_in(cx, |v, window, cx| v.on_key_down(&event, window, cx));
+    }
+
+    fn click(cx: &mut VisualTestContext, view: &Entity<EditorView>, x: f32, y: f32) {
+        view.update_in(cx, |v, window, cx| {
+            let position = v.placement.to_window(P::new(x, y));
+            let modifiers = gpui::Modifiers::default();
+            v.on_mouse_down(&MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false }, window, cx);
+            v.on_mouse_up(&MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }, window, cx);
+        });
+    }
+
+    fn order(cx: &mut VisualTestContext, view: &Entity<EditorView>) -> Vec<uuid::Uuid> {
+        view.update(cx, |v, _| v.editor.document.annotations.iter().map(|a| a.id).collect())
+    }
+
+    /// Home, End, Page Up and Page Down each change what the canvas draws on top (#1574): the document's order and
+    /// the colour drawn where two shapes overlap agree after every move, and after deselecting.
+    #[gpui::test]
+    fn the_z_order_keys_change_which_annotation_is_drawn_on_top(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        let (red, blue) = red_under_blue(cx, &view);
+        assert_eq!(overlap_color(cx, &view), BLUE);
+        view.update(cx, |v, _| v.editor.select(Some(red)));
+        for (key, expected_order, expected_color) in [
+            ("home", [blue, red], RED),
+            ("end", [red, blue], BLUE),
+            ("pageup", [blue, red], RED),
+            ("pagedown", [red, blue], BLUE),
+        ] {
+            press_key(cx, &view, key);
+            assert_eq!(order(cx, &view), expected_order, "{key}");
+            assert_eq!(overlap_color(cx, &view), expected_color, "{key}");
+        }
+        press_key(cx, &view, "home");
+        view.update_in(cx, |v, window, cx| {
+            let changes = v.editor.select(None);
+            v.apply(changes, window, cx);
+        });
+        assert_eq!(overlap_color(cx, &view), RED, "deselected");
+    }
+
+    /// The same by the mouse: a click on the top shape selects it, End sends it to the back, and a click on the empty
+    /// image deselects, leaving the other shape on top.
+    #[gpui::test]
+    fn a_shape_picked_by_a_click_stays_at_the_back_after_deselecting(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        let (red, blue) = red_under_blue(cx, &view);
+        click(cx, &view, 120.0, 100.0);
+        assert_eq!(view.update(cx, |v, _| v.editor.selected_id()), Some(blue));
+        press_key(cx, &view, "end");
+        assert_eq!(overlap_color(cx, &view), RED);
+        click(cx, &view, 350.0, 280.0);
+        assert_eq!(view.update(cx, |v, _| v.editor.selected_id()), None);
+        assert_eq!(order(cx, &view), vec![blue, red]);
+        assert_eq!(overlap_color(cx, &view), RED);
+    }
+
+    /// Overlapping numbered steps: the drawn layer changes with the order too.
+    #[gpui::test]
+    fn the_order_of_overlapping_steps_changes_what_is_drawn(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        view.update(cx, |v, cx| {
+            v.editor.clear_annotations();
+            v.editor.set_tool(EditorTool::Step);
+            v.editor.press(P::new(60.0, 60.0), Modifiers::default());
+            v.editor.release(P::new(60.0, 60.0), Modifiers::default());
+            v.editor.press(P::new(200.0, 200.0), Modifiers::default());
+            v.editor.release(P::new(200.0, 200.0), Modifiers::default());
+            v.editor.nudge_selected(-125.0, -135.0);
+            v.editor.set_tool(EditorTool::Select);
+            v.layer_dirty = true;
+            cx.notify();
+        });
+        draw_frame(cx);
+        let ids = order(cx, &view);
+        let drawn = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.layers.below_bytes().unwrap());
+        let (first_on_top, second_on_top) = (drawn(cx), ids.clone());
+        view.update(cx, |v, _| v.editor.select(Some(ids[1])));
+        press_key(cx, &view, "end");
+        draw_frame(cx);
+        assert_eq!(order(cx, &view), vec![ids[1], ids[0]]);
+        assert_ne!(drawn(cx), first_on_top, "the step that was under is on top");
+        press_key(cx, &view, "home");
+        draw_frame(cx);
+        assert_eq!(order(cx, &view), second_on_top);
+        assert_eq!(drawn(cx), first_on_top);
+    }
+
+    /// An editor of `width` x `height` pixels with "Zoom to fit on open" on or off, before its first frame.
+    fn editor_of(width: u32, height: u32, fit_on_open: bool, cx: &mut gpui::TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui::component::init(cx);
+            Theme::init(cx, sharex_theme::ThemeKind::Dark);
+        });
+        cx.add_window_view(|_, cx| {
+            let image = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 255]));
+            let options = EditorOptions { zoom_to_fit_on_open: fit_on_open, ..EditorOptions::default() };
+            EditorView::new(image, options, EditorConfig::default(), cx)
+        })
+    }
+
+    fn zoom_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> f32 {
+        view.update(cx, |v, _| v.zoom)
+    }
+
+    /// "Zoom to fit on open" (#1573): an image larger than the canvas opens zoomed to fit once the view has its size;
+    /// with the option off, or an image that fits, it opens at 100%.
+    #[gpui::test]
+    fn a_large_image_opens_zoomed_to_fit_when_the_option_is_on(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor_of(3840, 2160, true, cx);
+        draw_frame(cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let expected = ((f32::from(viewport.width) - 16.0) / 3840.0).min((f32::from(viewport.height) - 16.0) / 2160.0);
+        assert!(expected < 1.0);
+        assert_eq!(zoom_of(&view, cx), expected);
+        // The image fits the canvas, and the layers are drawn for that zoom.
+        view.update(cx, |v, _| assert!(v.placement.zoom == expected));
+    }
+
+    #[gpui::test]
+    fn the_image_opens_at_100_percent_with_the_option_off_or_when_it_fits(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor_of(3840, 2160, false, cx);
+        draw_frame(cx);
+        assert_eq!(zoom_of(&view, cx), 1.0, "option off");
+        let (view, cx) = editor_of(400, 300, true, cx);
+        draw_frame(cx);
+        assert_eq!(zoom_of(&view, cx), 1.0, "a small image is not magnified");
+    }
+
+    #[gpui::test]
+    fn the_image_is_fitted_once_and_a_loaded_image_is_fitted_again(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor_of(3840, 2160, true, cx);
+        draw_frame(cx);
+        let fitted = zoom_of(&view, cx);
+        assert!(fitted < 1.0);
+        // The user zooms to 100%: later frames leave it.
+        view.update(cx, |v, cx| v.set_zoom(1.0, None, cx));
+        draw_frame(cx);
+        draw_frame(cx);
+        assert_eq!(zoom_of(&view, cx), 1.0, "fitted once");
+        // A new image replaces it (File > Open): it is fitted too, as C# does when the annotations are cleared.
+        view.update_in(cx, |v, window, cx| v.load(image::RgbaImage::from_pixel(4000, 3000, image::Rgba([0, 0, 0, 255])), None, window, cx));
+        draw_frame(cx);
+        let viewport = cx.update(|window, _| window.viewport_size());
+        let expected = ((f32::from(viewport.width) - 16.0) / 4000.0).min((f32::from(viewport.height) - 16.0) / 3000.0);
+        assert_eq!(zoom_of(&view, cx), expected);
+    }
+
+    #[test]
+    fn the_fit_zoom_is_the_smaller_ratio_and_never_magnifies() {
+        assert_eq!(fit_zoom(1016.0, 768.0, 1000.0, 1000.0), 752.0 / 1000.0);
+        assert_eq!(fit_zoom(1016.0, 768.0, 2000.0, 100.0), 1000.0 / 2000.0);
+        assert_eq!(fit_zoom(1016.0, 768.0, 400.0, 300.0), 1.0);
+    }
+
+    /// The gestures of the entries of a menu, as written.
+    fn gestures(entries: &[MenuEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuEntry::Item { gesture, .. } => gesture.as_ref().map(|g| g.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// #1575: the menus name the shortcut key of the system: Ctrl, and Cmd on macOS, where Cmd does what Ctrl does
+    /// (D161). The keys without it (Home, PageUp, Escape) read the same everywhere.
+    #[gpui::test]
+    fn the_menus_and_tooltips_name_the_shortcut_key_of_the_system(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = editor(false, cx);
+        let key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let other = if cfg!(target_os = "macos") { "Ctrl" } else { "Cmd" };
+        let (file, context) = view.update(cx, |v, cx| (gestures(&v.file_menu(cx)), gestures(&v.context_menu_entries(cx))));
+        for expected in ["N", "O", "S", "Shift+S"] {
+            assert!(file.contains(&format!("{key}+{expected}")), "{file:?}");
+        }
+        for expected in ["Z", "Y", "Shift+F", "X", "Shift+C", "V", "D", "H"] {
+            assert!(context.contains(&format!("{key}+{expected}")), "{context:?}");
+        }
+        for gesture in ["Home", "PageUp", "PageDown", "End"] {
+            assert!(context.iter().any(|g| g == gesture), "{context:?}");
+        }
+        assert!(file.iter().chain(&context).all(|g| !g.contains(other)), "{file:?} {context:?}");
     }
 }

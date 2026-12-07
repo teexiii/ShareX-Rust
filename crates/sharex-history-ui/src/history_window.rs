@@ -434,7 +434,7 @@ impl HistoryView {
                 }
                 ws.is_maximized = maximized;
             } else {
-                let (bounds, maximized) = match window.window_bounds() {
+                let (bounds, maximized) = match sharex_ui::window_place::saved_window_bounds(window) {
                     gpui::WindowBounds::Windowed(b) => (b, false),
                     gpui::WindowBounds::Maximized(b) | gpui::WindowBounds::Fullscreen(b) => (b, true),
                 };
@@ -464,9 +464,9 @@ impl HistoryView {
         self.loaded = false;
         cx.notify();
         let path = self.db_path.clone();
-        let task = cx.background_executor().spawn({
+        let task = sharex_ui::large_stack::spawn_fallible("history-load", {
             let path = path.clone();
-            async move { History::open(&path).and_then(|h| h.load()) }
+            move || History::open(&path).and_then(|h| h.load())
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -575,14 +575,14 @@ impl HistoryView {
         let id = self.items[index].id;
         if modifiers.shift {
             let anchor = self.anchor.unwrap_or(row);
-            if !modifiers.control {
+            if !sharex_ui::keys::ctrl_held(&modifiers) {
                 self.selection.clear();
             }
             let (a, b) = if anchor <= row { (anchor, row) } else { (row, anchor) };
             for r in a..=b {
                 self.selection.insert(self.items[self.filtered[r]].id);
             }
-        } else if modifiers.control || modifiers.platform {
+        } else if sharex_ui::keys::ctrl_held(&modifiers) {
             if !self.selection.remove(&id) {
                 self.selection.insert(id);
             }
@@ -625,12 +625,12 @@ impl HistoryView {
         self.preview.cancel_loading();
         let Some(item) = item else { return };
         let task = match preview_source(&item) {
-            Some(PreviewSource::LocalFile(path)) => cx.background_executor().spawn(async move { load_preview(&path) }),
+            Some(PreviewSource::LocalFile(path)) => sharex_ui::large_stack::spawn_fallible("history-preview-file", move || load_preview(&path)),
             Some(PreviewSource::RemoteUrl(url)) => {
                 let Some(download) = self.services.download_image.clone() else { return };
                 let cancel = Arc::new(AtomicBool::new(false));
                 self.preview.cancel = Some(cancel.clone());
-                cx.background_executor().spawn(async move {
+                sharex_ui::large_stack::spawn_fallible("history-preview-url", move || {
                     let bytes = download(&url, cancel.clone())?;
                     if cancel.load(Ordering::Relaxed) {
                         anyhow::bail!("cancelled");
@@ -778,7 +778,7 @@ impl HistoryView {
     /// The search box's keys for its suggestions (`AutoCompleteBox.OnKeyDown`).
     fn search_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = e.keystroke.modifiers;
-        if m.control || m.platform {
+        if sharex_ui::keys::ctrl_held(&m) {
             return;
         }
         let key = e.keystroke.key.as_str();
@@ -960,7 +960,7 @@ impl HistoryView {
             window.focus(&self.list_focus, cx);
             sharex_ui::focus::moved_without_adorner(window, cx);
         }
-        let ctrl = m.control || m.platform;
+        let ctrl = sharex_ui::keys::ctrl_held(&m);
         let row = self.cursor.unwrap_or(0);
         let page = 10;
         let handled = match key {
@@ -997,7 +997,7 @@ impl HistoryView {
                 crate::menu::copy_image(self);
                 true
             }
-            "delete" => {
+            k if sharex_ui::keys::delete_key(k, &m) => {
                 self.confirm_delete(m.shift, window, cx);
                 true
             }

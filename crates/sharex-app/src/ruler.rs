@@ -84,10 +84,11 @@ fn contrast_ratio(a: Rgba8, b: Rgba8) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// Captured pixels per window point on a monitor. This is the monitor's scale, except on macOS, where every monitor
-/// is captured at the highest scale of all of them.
+/// Captured pixels per window point on a monitor ([`MonitorInfo::pixels_per_point`]): the monitor's scale when
+/// `logical` is just the rounded scaled width (as on X11 at fractional scales), else `bounds.width / logical.2` (as on
+/// macOS when every monitor is captured at the highest scale or on mixed-scale Wayland).
 pub(crate) fn pixels_per_point(m: &MonitorInfo) -> f32 {
-    if m.logical.2 > 0.0 { m.bounds.width as f32 / m.logical.2 } else { m.scale_factor }
+    m.pixels_per_point()
 }
 
 /// A label's text, shaped, and its capsule size in device independent pixels (`MeasureLabel`).
@@ -277,7 +278,7 @@ impl RulerOverlay {
             "v" => self.ruler.set_axis(Axis::Vertical),
             "space" => self.ruler.toggle_axis(),
             "delete" => self.ruler.clear(),
-            "c" if k.modifiers.control => {
+            "c" if sharex_ui::keys::ctrl_held(&k.modifiers) => {
                 if let Some(text) = self.ruler.measurement_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
@@ -529,6 +530,8 @@ fn try_open(cx: &mut App) -> anyhow::Result<()> {
             options.window_background = WindowBackgroundAppearance::Transparent;
             let s = state.clone();
             cx.open_window(options, move |window, cx| {
+                // macOS: the whole display, menu bar included, not the part below it (#1505).
+                sharex_ui::native::cover_screen(window, cx);
                 window.set_window_title(title);
                 if overlay_takes_keys(style, focus) {
                     let handle = s.read(cx).focus.clone();

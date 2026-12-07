@@ -569,13 +569,12 @@ impl ScreenRecordWindow {
         on_actions: OnRecordActions,
         cx: &mut App,
     ) -> anyhow::Result<WindowHandle<Self>> {
-        let screens = actions_toolbar::screens();
-        let screen = actions_toolbar::screen_at(
-            &screens,
-            (state.recording_region.x, state.recording_region.y),
-        );
-        let scale = screen.map_or(1.0, |s| s.scale);
-        let work = screen.map(|s| s.work);
+        let screen = super::region_border::desktop_screen_at((
+            state.recording_region.x,
+            state.recording_region.y,
+        ));
+        let scale = screen.map_or(1.0, |(_, s)| s);
+        let work = screen.map(|(w, _)| w);
         let geometry = RecordWindowGeometry::compute(
             state.recording_region,
             state.displayed_toolbar_width(),
@@ -870,13 +869,11 @@ impl ScreenRecordWindow {
         }
         if shown.is_none_or(|s| s.image != wanted.image) {
             if let Some((key, color)) = wanted.image.app_icon() {
-                if let Some(image) = crate::tray::app_icon_image(key, color, cx) {
-                    tray.icon.set_image(image, cx);
-                }
+                tray.icon.set_app_icon(key, color, cx);
             } else if let RecordTrayImage::Progress(progress) = wanted.image {
                 // Drawn off the main thread: the first text loads the system fonts.
                 let size = crate::platform::small_icon_size();
-                let image = cx.background_executor().spawn(async move {
+                let image = sharex_ui::large_stack::spawn_opt("record-progress-icon", move || {
                     crate::tray::progress_icon(i32::from(progress), size, PROGRESS_FILL)
                 });
                 cx.spawn(async move |this, cx| {
@@ -937,16 +934,14 @@ fn tray_menu_entries(tray: &RecordTray, handle: WindowHandle<ScreenRecordWindow>
 fn show_tray(handle: WindowHandle<ScreenRecordWindow>, cx: &mut App) {
     let _ = handle.update(cx, |view, _, cx| {
         let wanted = view.tray_state.clone();
-        let Some(image) = wanted.image.app_icon().and_then(|(key, color)| crate::tray::app_icon_image(key, color, cx)) else {
-            return;
-        };
+        let Some((key, color)) = wanted.image.app_icon() else { return };
         let menu_state = Rc::new(RefCell::new(wanted.clone()));
         let shared = menu_state.clone();
         let menu: crate::tray::ToolMenu = Rc::new(move |_| tray_menu_entries(&shared.borrow(), handle));
         let on_click = move |cx: &mut App| {
             let _ = handle.update(cx, |view, _, cx| view.start_stop(cx));
         };
-        if let Some(icon) = ToolTrayIcon::with_image("screen-recording", image, &wanted.tooltip, on_click, Some(menu), cx) {
+        if let Some(icon) = ToolTrayIcon::with_app_icon("screen-recording", key, color, &wanted.tooltip, on_click, Some(menu), cx) {
             view.tray = Some(RecordTrayIcon { icon, menu: menu_state });
             view.tray_shown = Some(wanted);
         }
@@ -956,13 +951,12 @@ fn show_tray(handle: WindowHandle<ScreenRecordWindow>, cx: &mut App) {
 impl ScreenRecordWindow {
 
     fn reconfigure_geometry(&mut self, window: &mut Window, cx: &mut App) {
-        let screens = actions_toolbar::screens();
-        let screen = actions_toolbar::screen_at(
-            &screens,
-            (self.state.recording_region.x, self.state.recording_region.y),
-        );
-        let scale = screen.map_or(window.scale_factor().max(0.5), |s| s.scale);
-        let work = screen.map(|s| s.work);
+        let screen = super::region_border::desktop_screen_at((
+            self.state.recording_region.x,
+            self.state.recording_region.y,
+        ));
+        let scale = screen.map_or(window.scale_factor().max(0.5), |(_, s)| s);
+        let work = screen.map(|(w, _)| w);
         self.geometry = RecordWindowGeometry::compute(
             self.state.recording_region,
             self.state.displayed_toolbar_width(),
@@ -972,18 +966,28 @@ impl ScreenRecordWindow {
         if self.layer_monitor.is_some() {
             return;
         }
-        let w_px = (self.geometry.window_width_logical * scale).ceil() as i32;
-        let h_px = (self.geometry.window_height_logical * scale).ceil() as i32;
-        crate::platform::set_window_rect(
-            window,
-            (
-                self.geometry.window_origin_px.0,
-                self.geometry.window_origin_px.1,
-                w_px,
-                h_px,
-            ),
-            cx,
-        );
+        if crate::platform::window_rect(window).is_some() {
+            let w_px = (self.geometry.window_width_logical * scale).ceil() as i32;
+            let h_px = (self.geometry.window_height_logical * scale).ceil() as i32;
+            crate::platform::set_window_rect(
+                window,
+                (
+                    self.geometry.window_origin_px.0,
+                    self.geometry.window_origin_px.1,
+                    w_px,
+                    h_px,
+                ),
+                cx,
+            );
+        } else {
+            let target = size(
+                px(self.geometry.window_width_logical),
+                px(self.geometry.window_height_logical),
+            );
+            if window.viewport_size() != target {
+                window.resize(target);
+            }
+        }
     }
 
     fn virtual_screen_bounds() -> PixelRect {

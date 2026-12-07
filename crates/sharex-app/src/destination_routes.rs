@@ -177,6 +177,9 @@ pub fn open(cx: &mut App) {
 
 /// Opens the Destination settings window directly on a specific tab (one of the `TAB_*` constants).
 pub fn open_tab(tab: usize, cx: &mut App) {
+    if !crate::upload::uploader_settings_enabled(cx) {
+        return;
+    }
     cx.default_global::<OpenWindow>();
     if let Some(handle) = cx.global::<OpenWindow>().0
         && handle
@@ -643,7 +646,9 @@ impl DestinationSettingsWindow {
         self.ftp_test_result = None;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let (ok, line) = cx.background_executor().spawn(async move { ftp_view::run_test(request, store.as_ref(), cancel) }).await;
+            let (ok, line) = sharex_ui::large_stack::spawn("ftp-test", move || ftp_view::run_test(request, store.as_ref(), cancel))
+                .await
+                .unwrap_or_else(|e| (false, e.to_string()));
             let _ = this.update_in(cx, |this, _, cx| {
                 if this.ftp_test.as_ref().is_some_and(|(n, _)| *n == nonce) {
                     this.ftp_test = None;
@@ -954,12 +959,10 @@ impl DestinationSettingsWindow {
         self.set_status(StatusKind::Info, format!("Waiting for the browser to sign in '{}'. Click Cancel to stop.", inst.name), cx);
         let uploader = inst.uploader.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    instance_oauth::authorize_instance(&job, &uploader, client, &config, sharex_core::shell::open_url, SIGN_IN_TIMEOUT)
-                })
-                .await;
+            let result = sharex_ui::large_stack::spawn_fallible("instance-oauth-authorize", move || {
+                instance_oauth::authorize_instance(&job, &uploader, client, &config, sharex_core::shell::open_url, SIGN_IN_TIMEOUT)
+            })
+            .await;
             let _ = this.update_in(cx, |this, window, cx| this.finish_sign_in(id, result, window, cx));
         })
         .detach();
@@ -1014,7 +1017,7 @@ impl DestinationSettingsWindow {
         self.sign_in = Some((id.clone(), job.cancel.clone()));
         self.set_status(StatusKind::Info, "Checking the code with the provider...", cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { instance_oauth::complete_pasted_code(&job, &pending, &text) }).await;
+            let result = sharex_ui::large_stack::spawn_fallible("instance-oauth-code", move || instance_oauth::complete_pasted_code(&job, &pending, &text)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let failed = result.is_err();
                 if !failed {
@@ -2546,5 +2549,27 @@ mod tests {
         assert_eq!(parse_instance_settings_json(r#"{"Bucket":"media"}"#).unwrap()["Bucket"], "media");
         assert!(parse_instance_settings_json("[1, 2]").is_err());
         assert!(parse_instance_settings_json("{bad").is_err());
+    }
+
+    #[test]
+    fn destination_routes_window_opens_for_disable_upload_setting_but_not_system_policy() {
+        for (policy, setting, expected) in [
+            (false, true, &["Destination settings..."][..]),
+            (true, false, &[][..]),
+        ] {
+            crate::upload::with_disable_upload_policy_for_test(policy, || {
+                let dir = std::env::temp_dir().join(format!("sharex-routes-disable-upload-{policy}-{setting}"));
+                let mut state = AppState::load(sharex_core::paths::AppPaths { personal_folder: dir, portable: false, sandbox: true });
+                state.config.disable_upload = setting;
+                let (platform, opened_titles) = crate::sys::test_platform::SilentStartupPlatform::new();
+                gpui::Application::with_platform(platform).run(move |cx| {
+                    cx.set_global(state);
+                    crate::theme::apply(cx);
+                    sharex_l10n::set_language("en");
+                    open(cx);
+                });
+                assert_eq!(opened_titles.borrow().as_slice(), expected);
+            });
+        }
     }
 }

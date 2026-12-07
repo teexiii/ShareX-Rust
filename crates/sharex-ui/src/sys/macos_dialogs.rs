@@ -11,7 +11,7 @@
 //! uniform type, it shows every file rather than hide some.
 
 use super::dialog_types::{
-    existing_directory, open_extensions, save_extensions, with_default_extension, without_doubled_extension,
+    existing_directory, open_extensions, panel_name, save_extensions, with_default_extension, without_doubled_extension,
 };
 use crate::open_dialog::{OpenOptions, OpenReceiver};
 use crate::save_dialog::{initial_type, FileType, SaveReceiver};
@@ -54,7 +54,7 @@ pub(crate) fn prompt_for_paths(options: OpenOptions, cx: &gpui::App) -> OpenRece
         panel.setAllowsMultipleSelection(options.multiple);
         panel.setCanCreateDirectories(true);
         panel.setResolvesAliases(false);
-        if let Some(types) = open_extensions(&options).and_then(|e| content_types(&e)) {
+        if let Some(types) = open_extensions(&options).and_then(|e| content_types(&e, false, None)) {
             panel.setAllowedContentTypes(&types);
         }
         let sender = Cell::new(Some(sender));
@@ -100,16 +100,20 @@ pub(crate) fn prompt_for_new_path(directory: &Path, suggested_name: Option<&str>
         if let Some(url) = existing_directory(&directory).and_then(NSURL::from_directory_path) {
             panel.setDirectoryURL(Some(&url));
         }
+        let extensions = save_extensions(&types, suggested_name.as_deref());
+        let content = (!extensions.is_empty()).then(|| content_types(&extensions, true, suggested_extension(suggested_name.as_deref()))).flatten();
         if let Some(name) = suggested_name.as_deref() {
-            panel.setNameFieldStringValue(&NSString::from_str(name));
+            // The panel starts on the suggested name's type, which `content_types` keeps even when it is made up.
+            let dynamic = content.is_some()
+                && suggested_extension(Some(name)).and_then(|e| UTType::typeWithFilenameExtension(&NSString::from_str(e))).is_some_and(|t| t.isDynamic());
+            panel.setNameFieldStringValue(&NSString::from_str(panel_name(name, &extensions, dynamic)));
         }
         set_title(&panel, title.as_deref());
         panel.setCanCreateDirectories(true);
         // macOS 15 and later: the Format menu (`showsContentTypes`, gated above our macOS 13.4 deployment target),
         // and the doubled extension its panel sometimes gives back.
         let macos_15 = panel.respondsToSelector(sel!(setShowsContentTypes:));
-        let extensions = save_extensions(&types, suggested_name.as_deref());
-        if let Some(content) = (!extensions.is_empty()).then(|| content_types(&extensions)).flatten() {
+        if let Some(content) = content {
             panel.setAllowedContentTypes(&content);
             if macos_15 {
                 panel.setShowsContentTypes(true);
@@ -126,7 +130,7 @@ pub(crate) fn prompt_for_new_path(directory: &Path, suggested_name: Option<&str>
                 let result = (response == NSModalResponseOK)
                     .then(|| panel.URL().filter(|url| url.isFileURL()).and_then(|url| url.to_file_path()))
                     .flatten()
-                    .map(|path| if macos_15 { without_doubled_extension(path) } else { path })
+                    .map(|path| if macos_15 { without_doubled_extension(path, &extensions) } else { path })
                     .map(|path| with_default_extension(path, start.as_ref()));
                 panel.orderOut(None);
                 let _ = sender.send(Ok(result));
@@ -151,16 +155,43 @@ fn set_title(panel: &NSSavePanel, title: Option<&str>) {
 }
 
 /// The uniform types of `extensions`, each once in order; `None` when one of them has none, so that the panel isn't
-/// limited to fewer types than the dialog lists.
-fn content_types(extensions: &[String]) -> Option<Retained<NSArray<UTType>>> {
+/// limited to fewer types than the dialog lists. For a save panel (`for_save`, with the suggested name's extension) the
+/// dynamic types macOS makes up for extensions it doesn't know (`.jfif` has one) are left out when declared types
+/// remain: the Format menu would list each as its bare extension beside the type it belongs to ("JPEG image",
+/// "jfif"). The suggested name's own one stays, so saving `shot.jfif` doesn't ask whether to keep `.jfif`; a name typed
+/// with such an extension is still kept, after the panel asks (`allowsOtherFileTypes`).
+fn content_types(extensions: &[String], for_save: bool, suggested_extension: Option<&str>) -> Option<Retained<NSArray<UTType>>> {
     let mut types: Vec<Retained<UTType>> = Vec::with_capacity(extensions.len());
+    let mut suggested: Vec<bool> = Vec::with_capacity(extensions.len());
     for ext in extensions {
         let ut = UTType::typeWithFilenameExtension(&NSString::from_str(ext))?;
-        if !types.contains(&ut) {
-            types.push(ut);
+        let is_suggested = suggested_extension.is_some_and(|s| s.eq_ignore_ascii_case(ext));
+        match types.iter().position(|t| *t == ut) {
+            Some(i) => suggested[i] |= is_suggested,
+            None => {
+                types.push(ut);
+                suggested.push(is_suggested);
+            }
         }
     }
+    if for_save {
+        let dynamic: Vec<bool> = types.iter().map(|t| t.isDynamic()).collect();
+        let keep = kept_types(&dynamic, &suggested);
+        types = types.into_iter().zip(keep).filter_map(|(t, keep)| keep.then_some(t)).collect();
+    }
     Some(NSArray::from_retained_slice(&types))
+}
+
+/// Which of the types (given whether each is dynamic, and whether it is the suggested name's) a save panel lists: the
+/// declared ones and the suggested name's, or all of them when every one is dynamic.
+fn kept_types(dynamic: &[bool], suggested: &[bool]) -> Vec<bool> {
+    let any_declared = dynamic.iter().any(|d| !d);
+    dynamic.iter().zip(suggested).map(|(d, s)| !d || *s || !any_declared).collect()
+}
+
+/// The extension of the name a save panel suggests, without its dot.
+fn suggested_extension(name: Option<&str>) -> Option<&str> {
+    name.and_then(|n| std::path::Path::new(n).extension()).and_then(|e| e.to_str())
 }
 
 /// The `NSWindow` of `owner` (else AppKit's key or main window), for the panel to open as a sheet on it; `None` when
@@ -179,11 +210,44 @@ fn can_host_sheet(window: &NSWindow) -> bool {
     window.isVisible() && !window.isMiniaturized() && window.attachedSheet().is_none() && window.canBecomeMainWindow()
 }
 
-fn ns_window(window: &gpui::Window, _mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
+pub(super) fn ns_window(window: &gpui::Window, _mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     // `Window` has a `window_handle` of its own (GPUI's handle), so the trait's is named.
     let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw() else { return None };
     // SAFETY: `_mtm` proves this runs on the AppKit main thread, and `handle.ns_view` comes from GPUI's live `Window`
     // borrow for the duration of this call; it is only borrowed to retain its owning `NSWindow`.
     let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
     view.window()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The save panel leaves out the made-up types of unknown extensions (`.jfif`) beside declared ones, but keeps a
+    /// list of only made-up types, so a custom format still gets its Format entry.
+    #[test]
+    fn a_save_panel_lists_declared_types() {
+        assert_eq!(kept_types(&[false, true, false], &[false, false, false]), vec![true, false, true]);
+        assert_eq!(kept_types(&[true, true], &[false, false]), vec![true, true]);
+        assert_eq!(kept_types(&[], &[]), Vec::<bool>::new());
+        // `shot.jfif`: its made-up type stays, so the panel doesn't ask whether to keep `.jfif`.
+        assert_eq!(kept_types(&[false, true, false], &[false, true, false]), vec![true, true, true]);
+    }
+
+    #[test]
+    fn the_suggested_extension_is_the_names() {
+        assert_eq!(suggested_extension(Some("shot.jfif")), Some("jfif"));
+        assert_eq!(suggested_extension(Some("shot")), None);
+        assert_eq!(suggested_extension(None), None);
+    }
+
+    /// The image types: `.jfif` has only a dynamic type on macOS, so the panel lists five formats, as the dialog does.
+    #[test]
+    fn the_image_types_have_one_format_each() {
+        let extensions: Vec<String> = crate::save_dialog::image_types().iter().flat_map(|t| t.extensions.clone()).collect();
+        let types = content_types(&extensions, true, Some("png")).expect("every image extension has a type");
+        assert_eq!(types.count(), 5);
+        let types = content_types(&extensions, true, Some("jfif")).expect("every image extension has a type");
+        assert_eq!(types.count(), 6);
+    }
 }

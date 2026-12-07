@@ -232,11 +232,15 @@ impl BackgroundRemoverWindow {
 
     /// `OpenModelsFolder`: created first, then shown, and the list read again.
     fn open_models_folder(&mut self, cx: &mut Context<Self>) {
-        if let Err(e) = std::fs::create_dir_all(&self.models_folder) {
+        if !AppState::get(cx).paths.sandbox
+            && let Err(e) = std::fs::create_dir_all(&self.models_folder)
+        {
             log::warn!("creating the models folder failed: {e:#}");
             return;
         }
-        sharex_core::shell::open_path(&self.models_folder);
+        if self.models_folder.is_dir() {
+            sharex_core::shell::open_path(&self.models_folder);
+        }
         self.refresh_models(cx);
     }
 
@@ -265,9 +269,9 @@ impl BackgroundRemoverWindow {
         let version = self.load_version;
         self.loading = true;
         cx.notify();
-        let work = cx.background_executor().spawn({
+        let work = sharex_ui::large_stack::spawn_fallible("bg-remover-load", {
             let path = path.clone();
-            async move { sharex_imaging::load_image(&path) }
+            move || sharex_imaging::load_image(&path)
         });
         cx.spawn(async move |this, cx| {
             let loaded = work.await;
@@ -320,7 +324,7 @@ impl BackgroundRemoverWindow {
         let device = self.device;
         let service = self.service.clone();
         let started = Instant::now();
-        let work = cx.background_executor().spawn(async move {
+        let work = sharex_ui::large_stack::spawn_fallible("bg-remover-run", move || {
             let image = sharex_imaging::load_image(&path)?;
             let removal = service.remove_background(&image, &model, device)?;
             Ok::<_, anyhow::Error>((image, path, removal, model))
@@ -423,7 +427,7 @@ impl BackgroundRemoverWindow {
         let Some(image) = self.result.clone() else { return };
         self.saving = true;
         cx.notify();
-        let work = cx.background_executor().spawn(async move { save_result(&image, &path) });
+        let work = sharex_ui::large_stack::spawn_fallible("bg-remover-save", move || save_result(&image, &path));
         cx.spawn(async move |this, cx| {
             let saved = work.await;
             let _ = this.update(cx, |this, cx| {

@@ -79,14 +79,15 @@ pub(crate) fn clamp_end(value: f64, start: f64, duration: f64) -> f64 {
 
 /// `VideoTrimmer_PlaybackError` with the player's reason, shared with the Video player. The reference text names
 /// Windows and its media components, which is right on Windows only: Linux plays through FFmpeg, and elsewhere there is
-/// no player yet (D129).
+/// no player yet (D129). The reason is a clause (`video playback is not available on this system yet`) after the text's
+/// full stop, so it starts a sentence of its own.
 pub(crate) fn playback_error(message: &str) -> String {
     let text = match std::env::consts::OS {
         "windows" => tr(t::VideoTrimmer_PlaybackError),
         "linux" => tr(t::VideoTrimmer_PlaybackErrorFFmpeg),
         _ => tr(t::VideoTrimmer_PlaybackErrorOther),
     };
-    text.replace("{0}", message)
+    text.replace("{0}", &sharex_core::text::sentence(message))
 }
 
 /// The words for an export that went wrong.
@@ -386,7 +387,7 @@ impl VideoTrimmerWindow {
         let duration = self.duration;
         let worker = cancel.clone();
         let ffmpeg = crate::video_thumbnailer_window::ffmpeg_path(&self.task, cx);
-        let work = cx.background_executor().spawn(async move { sharex_media::thumbnails(&path, &ffmpeg, duration, CELLS, (160, 90), &worker) });
+        let work = sharex_ui::large_stack::spawn_fallible("video-trimmer-thumbs", move || sharex_media::thumbnails(&path, &ffmpeg, duration, CELLS, (160, 90), &worker));
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
@@ -530,7 +531,7 @@ impl VideoTrimmerWindow {
             let (tx, rx) = async_channel::unbounded::<f64>();
             let worker = cancel.clone();
             let target = output.clone();
-            let work = cx.background_executor().spawn(async move {
+            let work = sharex_ui::large_stack::spawn("video-trimmer-export", move || {
                 trimmer::trim(&ffmpeg, &input, &target, start, end, duration, precise, worker, |p| {
                     let _ = tx.try_send(p);
                 })
@@ -554,20 +555,28 @@ impl VideoTrimmerWindow {
                 this.exporting = false;
                 this.export_cancel = None;
                 match result {
-                    Ok(Outcome::Saved) => {
+                    Ok(Ok(Outcome::Saved)) => {
                         this.progress = 100.0;
                         this.status = tr(t::VideoTrimmer_Saved).replace("{0}", &output.to_string_lossy());
                         this.output = Some(output);
                         crate::sound::play(sharex_core::NotificationSound::ActionCompleted, &this.task);
                     }
-                    Ok(Outcome::Cancelled) => {
+                    Ok(Ok(Outcome::Cancelled)) => {
                         this.progress = 0.0;
                         this.status = tr(t::VideoTrimmer_Cancelled).to_owned();
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("trimming a video failed: {e}");
+                        this.progress = 0.0;
+                        this.status = trim_message(&e);
+                        if !cancel.load(Ordering::Relaxed) {
+                            this.show_error(this.status.clone(), window, cx);
+                        }
                     }
                     Err(e) => {
                         log::warn!("trimming a video failed: {e}");
                         this.progress = 0.0;
-                        this.status = trim_message(&e);
+                        this.status = e.to_string();
                         if !cancel.load(Ordering::Relaxed) {
                             this.show_error(this.status.clone(), window, cx);
                         }
@@ -921,7 +930,7 @@ mod tests {
     #[test]
     fn the_playback_error_names_windows_only_on_windows() {
         let text = playback_error("the reason");
-        assert!(text.ends_with(" the reason"), "{text}");
+        assert!(text.ends_with(". The reason"), "{text}");
         assert_eq!(text.contains("Windows"), std::env::consts::OS == "windows", "{text}");
         assert_eq!(text.contains("FFmpeg"), std::env::consts::OS == "linux", "{text}");
     }

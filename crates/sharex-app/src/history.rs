@@ -14,6 +14,16 @@ fn download_preview_image(proxy: Option<sharex_uploaders::http::ProxySettings>, 
     sharex_uploaders::http::download_bytes(&job, url, MAX_PREVIEW_BYTES)
 }
 
+/// History's Upload file. With uploads off (`TaskHelpers.IsUploadAllowed`) it shows the refusal and stops there:
+/// no task and no history entry, as the upload job's own refusal would still add both (#1550).
+fn upload_history_file(path: &std::path::Path, cx: &mut App) {
+    if !crate::upload::is_upload_allowed(cx) {
+        return;
+    }
+    let task = AppState::get(cx).default_task_settings();
+    crate::upload_jobs::upload_file(path.to_path_buf(), task, cx);
+}
+
 /// The actions `TaskHelpers.OpenHistory` gives both windows. The animated GIF trimmer (TL-32) is not built yet, so its
 /// entry stays hidden, as the windows hide an action that is not given.
 fn services(cx: &App) -> HistoryServices {
@@ -21,10 +31,7 @@ fn services(cx: &App) -> HistoryServices {
     HistoryServices {
         // `UploadManager.UploadFile(filePath)`: a file upload task with the default task settings; the window stays
         // as it is until it is refreshed.
-        upload_file: Some(Rc::new(|path, cx| {
-            let task = AppState::get(cx).default_task_settings();
-            crate::upload_jobs::upload_file(path.to_path_buf(), task, cx);
-        })),
+        upload_file: Some(Rc::new(|path, cx| upload_history_file(path, cx))),
         edit_image: Some(Rc::new(|path, cx| crate::jobs::annotate_image_from_file(path, cx))),
         // `OpenPhotoEditor(filePath)`.
         edit_image_in_photo_editor: Some(Rc::new(|path, cx| crate::photo_editor::open(vec![path.to_path_buf()], None, None, cx))),
@@ -53,10 +60,19 @@ fn services(cx: &App) -> HistoryServices {
     }
 }
 
+/// The history database path (`AppPaths.HistoryFilePath`), or `None` in `-sandbox` mode so opening history never
+/// creates or mutates `History.db` inside the user's personal folder.
+fn history_db_path(paths: &sharex_core::AppPaths) -> Option<std::path::PathBuf> {
+    (!paths.sandbox).then(|| paths.history_file())
+}
+
 pub fn open_history(cx: &mut App) {
     let state = AppState::get(cx);
+    let Some(db) = history_db_path(&state.paths) else {
+        log::info!("Sandbox mode: history is disabled");
+        return;
+    };
     let settings = state.config.history_settings.clone();
-    let db = state.paths.history_file();
     let services = services(cx);
     let result = sharex_history_ui::open_history_window(db, settings, services, |s, cx| AppState::get_mut(cx).config.history_settings = s, cx);
     if let Err(e) = result {
@@ -66,8 +82,11 @@ pub fn open_history(cx: &mut App) {
 
 pub fn open_image_history(cx: &mut App) {
     let state = AppState::get(cx);
+    let Some(db) = history_db_path(&state.paths) else {
+        log::info!("Sandbox mode: image history is disabled");
+        return;
+    };
     let settings = state.config.image_history_settings.clone();
-    let db = state.paths.history_file();
     let services = services(cx);
     let result = sharex_history_ui::open_image_history_window(db, settings, services, |s, cx| AppState::get_mut(cx).config.image_history_settings = s, cx);
     if let Err(e) = result {
@@ -77,7 +96,10 @@ pub fn open_image_history(cx: &mut App) {
 
 /// `TaskHelpers.OpenStats`: the Share button runs the default task's after capture tasks on the picture of the page.
 pub fn open_stats(cx: &mut App) {
-    let db = AppState::get(cx).paths.history_file();
+    let Some(db) = history_db_path(&AppState::get(cx).paths) else {
+        log::info!("Sandbox mode: history stats are disabled");
+        return;
+    };
     let share: sharex_history_ui::ShareImage = Rc::new(|image, cx| {
         let task = AppState::get(cx).default_task_settings();
         let metadata = sharex_core::task_helpers::TaskMetadata { process_name: Some("ShareX".into()), ..Default::default() };
@@ -88,7 +110,7 @@ pub fn open_stats(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::download_preview_image;
+    use super::{download_preview_image, upload_history_file};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
@@ -117,5 +139,59 @@ mod tests {
 
         let err = download_preview_image(None, "http://127.0.0.1:1/shot.png", Arc::new(AtomicBool::new(true))).unwrap_err();
         assert!(err.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn sandbox_mode_has_no_history_db_path() {
+        let dir = std::path::PathBuf::from("/tmp/sharex-history-sandbox");
+        let sandbox = sharex_core::AppPaths { personal_folder: dir.clone(), portable: false, sandbox: true };
+        assert_eq!(super::history_db_path(&sandbox), None);
+        let normal = sharex_core::AppPaths { sandbox: false, ..sandbox };
+        assert_eq!(super::history_db_path(&normal), Some(dir.join("History.db")));
+    }
+
+    /// Runs History's Upload file on a 2 MB file with the large file warning at 1 MB, so that an allowed upload stops at
+    /// the confirmation window and sends nothing. Returns the tasks in the main window and the next task id.
+    fn upload_file_with(policy: bool, setting: bool) -> (usize, u64) {
+        crate::upload::with_disable_upload_policy_for_test(policy, || {
+            let dir = std::env::temp_dir().join(format!("sharex-history-upload-{}-{policy}-{setting}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("data.bin");
+            std::fs::write(&file, vec![0u8; 2 * 1024 * 1024]).unwrap();
+            let state = {
+                let mut s = crate::state::AppState::load(sharex_core::AppPaths { personal_folder: dir.join("settings"), portable: false, sandbox: true });
+                s.config.disable_upload = setting;
+                s.config.show_large_file_size_warning = 1;
+                s
+            };
+            let (platform, _titles) = crate::sys::test_platform::SilentStartupPlatform::new();
+            let result = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+            let out = result.clone();
+            sharex_ui::launch::run_on(gpui::Application::with_platform(platform), move |cx| {
+                cx.set_global(state);
+                crate::theme::apply(cx);
+                sharex_l10n::set_language("en");
+                upload_history_file(&file, cx);
+                let state = crate::state::AppState::get(cx);
+                out.set((state.tasks.len(), state.next_task_id));
+            });
+            let _ = std::fs::remove_dir_all(&dir);
+            result.get()
+        })
+    }
+
+    /// #1550: with uploads off (the setting, the system policy, or both), History's Upload file adds no task, and so no
+    /// history entry; the refusal box is all that shows.
+    #[test]
+    fn upload_file_with_uploads_off_adds_no_task() {
+        for (policy, setting) in [(false, true), (true, false), (true, true)] {
+            assert_eq!(upload_file_with(policy, setting), (0, 1), "policy {policy}, setting {setting}");
+        }
+    }
+
+    /// The control: with uploads allowed the same file makes one task (it waits at the large file warning).
+    #[test]
+    fn upload_file_with_uploads_allowed_adds_one_task() {
+        assert_eq!(upload_file_with(false, false), (1, 2));
     }
 }

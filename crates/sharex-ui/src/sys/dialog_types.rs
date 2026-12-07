@@ -23,6 +23,20 @@ pub(super) fn with_default_extension(path: PathBuf, t: Option<&FileType>) -> Pat
     }
 }
 
+/// The name a macOS save panel is given for the suggested `name` (#1524). The panel shows the name with the extension
+/// of the type it starts on after it, taking that extension off the name only when it is a declared type's: with a type
+/// macOS made up for an extension it doesn't know (`extension_is_dynamic`: the Photo editor's `.sxpe`, the settings
+/// backup's `.sxb`) the name showed it twice (`Untitled.sxpe.sxpe`), so the name goes without it and the panel adds it.
+/// Only the first of the panel's `extensions` comes off, since the panel adds back only the first type's: a name with
+/// another of the type's extensions (`shot.jfif`, where the type starts with `jpg`) or some other made-up one keeps it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn panel_name<'a>(name: &'a str, extensions: &[String], extension_is_dynamic: bool) -> &'a str {
+    match name.rfind('.') {
+        Some(dot) if extension_is_dynamic && dot > 0 && extensions.first().is_some_and(|e| e.eq_ignore_ascii_case(&name[dot + 1..])) => &name[..dot],
+        _ => name,
+    }
+}
+
 /// The extensions an open panel lets the user pick, which has one list where the Windows dialog has a choice of types:
 /// every extension of every type, lower case, each once. `None` (every file) for a folder picker, a picker without
 /// types, or one that lists every file (`*`) among its types, as choosing that type in the Windows dialog shows them all.
@@ -46,15 +60,27 @@ pub(super) fn save_extensions(types: &[FileType], suggested_name: Option<&str>) 
     unique(first.chain(rest).flat_map(|t| &t.extensions).filter(|e| *e != "*"))
 }
 
-/// macOS 15's save panel sometimes doubles the extension (`a.sql` comes back as `a.sql.s`, `a.txtx` as `a.txtx.txt`):
-/// the name without the extra one, as GPUI's own save prompt takes it off. Only asked on macOS 15 and later.
+/// macOS 15's save panel sometimes doubles the extension (`a.sql` comes back as `a.sql.s`,
+/// `ShareX-22.4.0-backup.sxb` as `ShareX-22.4.0-backup.sxb.sxb`): the name without the extra one, as GPUI's own save
+/// prompt takes it off. The last part goes when the part before it starts with it, whatever the case, and that part
+/// is one of the dialog's `extensions`, so `notes.2.2` or `a.b.b` stay as they are. A dialog without extensions keeps
+/// GPUI's rule for a name with two dots (`a.txtx.txt` comes back as `a.txtx`). Only asked on macOS 15 and later.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(super) fn without_doubled_extension(mut path: PathBuf) -> PathBuf {
+pub(super) fn without_doubled_extension(mut path: PathBuf, extensions: &[String]) -> PathBuf {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return path };
-    if let [_, second, third] = name.split('.').collect::<Vec<_>>()[..]
-        && !third.is_empty()
-        && second.starts_with(third)
-    {
+    let parts: Vec<&str> = name.split('.').collect();
+    let doubled = match parts[..] {
+        [.., before, last] if parts.len() >= 3 && !last.is_empty() => {
+            if extensions.is_empty() {
+                parts.len() == 3 && before.starts_with(last)
+            } else {
+                before.to_ascii_lowercase().starts_with(&last.to_ascii_lowercase())
+                    && extensions.iter().any(|e| e.eq_ignore_ascii_case(before))
+            }
+        }
+        _ => false,
+    };
+    if doubled {
         path.set_extension("");
     }
     path
@@ -73,6 +99,26 @@ fn unique<'a>(extensions: impl Iterator<Item = &'a String>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A made-up type's extension is left to the panel, which shows it after the name (#1524); a declared type's stays.
+    #[test]
+    fn the_panel_adds_a_made_up_types_extension_itself() {
+        let sxpe = vec!["sxpe".to_owned()];
+        let sxb = vec!["sxb".to_owned()];
+        assert_eq!(panel_name("Untitled.sxpe", &sxpe, true), "Untitled");
+        assert_eq!(panel_name("Untitled.SXPE", &sxpe, true), "Untitled");
+        assert_eq!(panel_name("ShareX-22.4.0-backup.sxb", &sxb, true), "ShareX-22.4.0-backup");
+        assert_eq!(panel_name("Untitled.png", &["png".to_owned()], false), "Untitled.png");
+        assert_eq!(panel_name(".sxpe", &sxpe, true), ".sxpe");
+        assert_eq!(panel_name("Untitled", &sxpe, true), "Untitled");
+        // A made-up extension the panel doesn't offer stays: the panel wouldn't add it back.
+        assert_eq!(panel_name("Untitled.xyz", &sxpe, true), "Untitled.xyz");
+        assert_eq!(panel_name("Untitled.sxpe", &[], true), "Untitled.sxpe");
+        // Only the first extension: the panel would show `shot.jpg` for a `shot.jfif` stripped of its own.
+        let jpeg = ["jpg", "jpeg", "jpe", "jfif"].map(String::from);
+        assert_eq!(panel_name("shot.jfif", &jpeg, true), "shot.jfif");
+        assert_eq!(panel_name("shot.jpg", &jpeg, true), "shot");
+    }
+
     use super::*;
 
     #[test]
@@ -96,6 +142,15 @@ mod tests {
         assert_eq!(with_default_extension(PathBuf::from("/tmp/shot"), None), PathBuf::from("/tmp/shot"));
     }
 
+    /// D160: a JPEG saved from the macOS panel keeps the `.jpeg` the panel gives it (UTType's preferred extension); only a
+    /// name with no extension at all gets the type's own first one, `.jpg`.
+    #[test]
+    fn a_jpeg_chosen_in_the_panel_keeps_its_extension() {
+        let jpeg = FileType::new("JPEG", &["jpg", "jpeg", "jpe", "jfif"]);
+        assert_eq!(with_default_extension(PathBuf::from("/tmp/shot.jpeg"), Some(&jpeg)), PathBuf::from("/tmp/shot.jpeg"));
+        assert_eq!(with_default_extension(PathBuf::from("/tmp/shot"), Some(&jpeg)), PathBuf::from("/tmp/shot.jpg"));
+    }
+
     #[test]
     fn an_open_panel_is_limited_to_its_types_unless_one_lists_every_file() {
         let images = OpenOptions::file().file_types(vec![FileType::new("Images", &[".png", "JPG"]), FileType::new("JPEG", &["jpg", "jpeg"])]);
@@ -117,9 +172,36 @@ mod tests {
 
     #[test]
     fn a_doubled_extension_is_taken_off() {
-        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/a.sql.s")), PathBuf::from("/tmp/a.sql"));
-        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/a.txtx.txt")), PathBuf::from("/tmp/a.txtx"));
-        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/shot.png")), PathBuf::from("/tmp/shot.png"));
-        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/shot.tar.gz")), PathBuf::from("/tmp/shot.tar.gz"));
+        let none: [String; 0] = [];
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/a.sql.s"), &none), PathBuf::from("/tmp/a.sql"));
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/a.txtx.txt"), &none), PathBuf::from("/tmp/a.txtx"));
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/shot.png"), &none), PathBuf::from("/tmp/shot.png"));
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/shot.tar.gz"), &none), PathBuf::from("/tmp/shot.tar.gz"));
+    }
+
+    /// One rule for any number of dots: the part before the last is one of the dialog's extensions and starts with
+    /// the last, whatever the case.
+    #[test]
+    fn a_doubled_extension_goes_only_after_one_of_the_dialogs_extensions() {
+        let sql = vec!["sql".to_string()];
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/a.sql.s"), &sql), PathBuf::from("/tmp/a.sql"));
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/my.report.sql.s"), &sql), PathBuf::from("/tmp/my.report.sql"));
+        assert_eq!(without_doubled_extension(PathBuf::from("/tmp/A.SQL.s"), &sql), PathBuf::from("/tmp/A.SQL"));
+        let png = vec!["png".to_string()];
+        for kept in ["/tmp/notes.2.2", "/tmp/a.b.b", "/tmp/shot.png", "/tmp/a.png."] {
+            assert_eq!(without_doubled_extension(PathBuf::from(kept), &png), PathBuf::from(kept), "{kept}");
+        }
+    }
+
+    #[test]
+    fn a_doubled_extension_after_a_dotted_name_is_taken_off_when_it_is_the_dialogs() {
+        let sxb = ["sxb".to_string()];
+        let backup = PathBuf::from("/tmp/ShareX-22.4.0-backup.sxb.sxb");
+        assert_eq!(without_doubled_extension(backup.clone(), &sxb), PathBuf::from("/tmp/ShareX-22.4.0-backup.sxb"));
+        assert_eq!(without_doubled_extension(backup.clone(), &[]), backup);
+        let version = PathBuf::from("/tmp/notes.v1.2.2");
+        assert_eq!(without_doubled_extension(version.clone(), &sxb), version);
+        let once = PathBuf::from("/tmp/ShareX-22.4.0-backup.sxb");
+        assert_eq!(without_doubled_extension(once.clone(), &sxb), once);
     }
 }

@@ -13,7 +13,7 @@ use crate::window::PixelEditorWindow;
 
 /// GPUI's modifiers as the tools see them (`KeyModifiers`).
 pub(crate) fn modifiers(m: gpui::Modifiers) -> Modifiers {
-    Modifiers { shift: m.shift, control: m.control, alt: m.alt, meta: m.platform }
+    Modifiers { shift: m.shift, control: sharex_photo_editor_ui::commands::ctrl_held(&m), alt: m.alt, meta: m.platform }
 }
 
 /// A key as the tools see it (`Key`), or `None` for a modifier on its own.
@@ -214,7 +214,7 @@ impl PixelEditorWindow {
             return true;
         }
         // `CommandRegistry.Match`, matched as the Photo editor matches its gestures (the layout's keys).
-        if let Some(command) = crate::commands::find_by(&self.editor.settings, |g| sharex_photo_editor_ui::commands::keystroke_matches(g, k, cx)) {
+        if let Some(command) = sharex_photo_editor_ui::commands::first_match(k, cx, |test| crate::commands::find_by(&self.editor.settings, test)) {
             self.execute(command.id, window, cx);
             return true;
         }

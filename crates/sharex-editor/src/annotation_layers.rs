@@ -109,7 +109,10 @@ impl EffectTextures {
             return;
         }
         let image = source.clone();
-        let job = std::thread::Builder::new().name("effect texture".into()).spawn(move || make_texture(&image, key, blurred.as_deref()));
+        let job = std::thread::Builder::new()
+            .name("effect texture".into())
+            .stack_size(sharex_ui::large_stack::STACK_SIZE)
+            .spawn(move || make_texture(&image, key, blurred.as_deref()));
         if let Ok(job) = job {
             self.pending.push(PendingTexture { key: k, source, job });
         }
@@ -579,6 +582,34 @@ impl AnnotationLayers {
     /// What to paint this frame.
     pub fn frame(&self) -> LayersFrame {
         LayersFrame { below: self.below.clone(), active: self.active.clone(), above: self.above.clone(), gpu: self.gpu.clone() }
+    }
+}
+
+#[cfg(test)]
+impl AnnotationLayers {
+    /// Where the layer of the annotations at rest (or under the one being edited) is painted.
+    pub(crate) fn below_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.below.as_ref().map(|l| l.bounds)
+    }
+
+    pub(crate) fn below_bytes(&self) -> Option<Vec<u8>> {
+        self.below.as_ref().and_then(|l| l.image.as_bytes(0)).map(<[u8]>::to_vec)
+    }
+
+    /// The colour (red, green, blue, alpha) the layer of the annotations at rest has at the window point `at`.
+    pub(crate) fn below_color_at(&self, at: Point<Pixels>) -> Option<[u8; 4]> {
+        let layer = self.below.as_ref()?;
+        let size = layer.image.size(0);
+        let bytes = layer.image.as_bytes(0)?;
+        let (x, y) = (at.x - layer.bounds.origin.x, at.y - layer.bounds.origin.y);
+        let scale = size.width.0 as f32 / f32::from(layer.bounds.size.width);
+        let (x, y) = ((f32::from(x) * scale) as i32, (f32::from(y) * scale) as i32);
+        if x < 0 || y < 0 || x >= size.width.0 || y >= size.height.0 {
+            return None;
+        }
+        let i = (y as usize * size.width.0 as usize + x as usize) * 4;
+        // The image is BGRA.
+        Some([bytes[i + 2], bytes[i + 1], bytes[i], bytes[i + 3]])
     }
 }
 

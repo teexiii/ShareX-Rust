@@ -220,7 +220,10 @@ fn export(cx: &mut App) {
         cx.update(|cx| set_busy(tr(m::ApplicationSettingsWindow_ExportingBackup).to_string(), cx));
         let target = path.clone();
         // The history is copied and the archive compressed here, not on the UI thread.
-        let result = cx.background_executor().spawn(async move { transfer::export_archive(&target, entries, history_db.as_deref()) }).await;
+        let result = sharex_ui::large_stack::spawn("settings-transfer", move || transfer::export_archive(&target, entries, history_db.as_deref()))
+            .await
+            .map_err(|e| sharex_core::settings::transfer::TransferError::from(std::io::Error::from(e)))
+            .and_then(|r| r);
         cx.update(|cx| match result {
             Ok(()) => set_status(tr(m::ApplicationSettingsWindow_BackupExportedTo).replace("{0}", &path.to_string_lossy()), cx),
             Err(e) => {
@@ -247,7 +250,10 @@ fn import(cx: &mut App) {
         }
         cx.update(|cx| set_busy(tr(m::ApplicationSettingsWindow_ImportingBackup).to_string(), cx));
         let source = path.clone();
-        let prepared = cx.background_executor().spawn(async move { transfer::prepare_import(&source) }).await;
+        let prepared = sharex_ui::large_stack::spawn("settings-transfer", move || transfer::prepare_import(&source))
+            .await
+            .map_err(|e| sharex_core::settings::transfer::TransferError::from(std::io::Error::from(e)))
+            .and_then(|r| r);
         cx.update(|cx| {
             let secrets = AppState::get(cx).secrets.clone();
             let result = prepared.and_then(|prepared| transfer::apply_import(AppState::get_mut(cx), prepared, secrets.as_ref()));
@@ -387,5 +393,23 @@ mod message_box_tests {
         let mut status = Status::default();
         status.begin("Importing backup...".into(), opened);
         assert_eq!(status.bar_elapsed(opened + Duration::from_millis(40)), Some(Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn a_transfer_gets_more_stack_than_a_gcd_worker_has() {
+        // 2 MB of locals: four times the 512 KB a GCD worker thread has.
+        let mut task = std::pin::pin!(sharex_ui::large_stack::spawn("settings-transfer", || {
+            let locals = [7u8; 2 * 1024 * 1024];
+            std::hint::black_box(&locals)[12_345]
+        }));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let byte = loop {
+            if let std::task::Poll::Ready(out) = task.as_mut().poll(&mut cx) {
+                break out;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(byte.unwrap(), 7);
     }
 }

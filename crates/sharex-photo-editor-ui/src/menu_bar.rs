@@ -291,12 +291,55 @@ pub fn header_text(index: usize) -> String {
 /// character on the current layout, and with Shift the shifted character without Shift (Ctrl+Shift+; comes as Ctrl
 /// and `:` on a US layout), which GPUI's keyboard mapper gives for the gesture too.
 pub fn command_for(keystroke: &gpui::Keystroke, editor: &PhotoEditorWindow, cx: &App) -> Option<&'static str> {
-    commands::find_by(&editor.settings.shortcuts, |g| keystroke_matches(g, keystroke, cx)).map(|c| c.id.as_str())
+    first_match(keystroke, cx, |test| commands::find_by(&editor.settings.shortcuts, test)).map(|c| c.id.as_str())
+}
+
+/// The command a keystroke runs, `find` looking one up with a gesture test: first the gestures that are the keystroke
+/// as pressed, then on macOS those it is with Cmd read as Ctrl (D161). So a gesture set to Cmd+Z itself wins over
+/// Undo's Ctrl+Z, wherever either is in the list. The Pixel editor finds its commands with it too.
+pub fn first_match<T>(keystroke: &gpui::Keystroke, cx: &App, find: impl Fn(&dyn Fn(&commands::Gesture) -> bool) -> Option<T>) -> Option<T> {
+    exact_then_cmd(keystroke, crate::sys::CMD_IS_CTRL, |g, k| keystroke_is(g, k, cx), find)
+}
+
+fn exact_then_cmd<T>(
+    keystroke: &gpui::Keystroke,
+    macos: bool,
+    is: impl Fn(&commands::Gesture, &gpui::Keystroke) -> bool,
+    find: impl Fn(&dyn Fn(&commands::Gesture) -> bool) -> Option<T>,
+) -> Option<T> {
+    find(&|g| is(g, keystroke)).or_else(|| command_as_ctrl(keystroke, macos).and_then(|k| find(&|g| is(g, &k))))
 }
 
 /// Whether a keystroke is a gesture, as [`command_for`] matches them (the Pixel editor matches its own commands with
-/// it too).
+/// it too). On macOS Cmd also works where the gesture says Ctrl (D161), as in the main window: Cmd is the macOS
+/// shortcut key, and the C# editors take only Control there.
 pub fn keystroke_matches(g: &commands::Gesture, keystroke: &gpui::Keystroke, cx: &App) -> bool {
+    keystroke_is(g, keystroke, cx) || command_as_ctrl(keystroke, crate::sys::CMD_IS_CTRL).is_some_and(|k| keystroke_is(g, &k, cx))
+}
+
+/// Whether Ctrl is held for a click, a wheel turn or a key the editors read Ctrl from themselves: Ctrl, or on macOS
+/// Cmd as well (D161), since Control with a click is the macOS right click.
+pub fn ctrl_held(m: &gpui::Modifiers) -> bool {
+    ctrl_or_cmd(m, crate::sys::CMD_IS_CTRL)
+}
+
+fn ctrl_or_cmd(m: &gpui::Modifiers, macos: bool) -> bool {
+    m.control || (macos && m.platform)
+}
+
+/// The keystroke with Cmd read as Ctrl, on macOS (`macos`) when Cmd is held without Ctrl; `None` otherwise.
+fn command_as_ctrl(keystroke: &gpui::Keystroke, macos: bool) -> Option<gpui::Keystroke> {
+    let m = &keystroke.modifiers;
+    (macos && m.platform && !m.control).then(|| {
+        let mut k = keystroke.clone();
+        k.modifiers.platform = false;
+        k.modifiers.control = true;
+        k
+    })
+}
+
+/// Whether a keystroke is a gesture exactly as pressed, with no Cmd-as-Ctrl reading: the layout's own keys only.
+pub(crate) fn keystroke_is(g: &commands::Gesture, keystroke: &gpui::Keystroke, cx: &App) -> bool {
     let m = &keystroke.modifiers;
     let mapper = cx.keyboard_mapper().clone();
     {
@@ -332,6 +375,48 @@ pub fn keystroke_matches(g: &commands::Gesture, keystroke: &gpui::Keystroke, cx:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cmd_holds_ctrl_for_clicks_on_macos_only() {
+        let m = |control, platform| gpui::Modifiers { control, platform, ..Default::default() };
+        assert!(ctrl_or_cmd(&m(false, true), true));
+        assert!(!ctrl_or_cmd(&m(false, true), false));
+        assert!(ctrl_or_cmd(&m(true, false), false));
+        assert!(!ctrl_or_cmd(&m(false, false), true));
+    }
+
+    /// D161: on macOS Cmd+Z reads as Ctrl+Z; Cmd with Ctrl, Cmd elsewhere and Ctrl alone stay as pressed.
+    #[test]
+    fn cmd_reads_as_ctrl_on_macos_only() {
+        let k = |s: &'static str| gpui::Keystroke::parse(s).unwrap();
+        let as_ctrl = command_as_ctrl(&k("cmd-shift-z"), true).unwrap();
+        assert_eq!(as_ctrl.key, "z");
+        assert!(as_ctrl.modifiers.control && as_ctrl.modifiers.shift && !as_ctrl.modifiers.platform);
+        assert!(command_as_ctrl(&k("cmd-z"), false).is_none());
+        assert!(command_as_ctrl(&k("ctrl-cmd-z"), true).is_none());
+        assert!(command_as_ctrl(&k("ctrl-z"), true).is_none());
+        let g = commands::parse("Ctrl+Shift+Z").unwrap();
+        assert!(commands::matches(&g, &as_ctrl.key, as_ctrl.modifiers.control, as_ctrl.modifiers.shift, as_ctrl.modifiers.alt, as_ctrl.modifiers.platform));
+    }
+
+    /// Review of #1528: on macOS a gesture set to Cmd+Z itself wins over Undo's Ctrl+Z even when it comes later in
+    /// the list; Cmd+Z still runs Undo when nothing is set to Cmd+Z.
+    #[test]
+    fn an_exact_gesture_wins_over_cmd_read_as_ctrl() {
+        let k = gpui::Keystroke::parse("cmd-z").unwrap();
+        let is = |g: &commands::Gesture, k: &gpui::Keystroke| {
+            let m = &k.modifiers;
+            commands::matches(g, &k.key, m.control, m.shift, m.alt, m.platform)
+        };
+        let list = |gestures: &[(&'static str, &str)]| -> Vec<(&'static str, commands::Gesture)> {
+            gestures.iter().map(|(id, g)| (*id, commands::parse(g).unwrap())).collect()
+        };
+        let find_in = |l: Vec<(&'static str, commands::Gesture)>| move |test: &dyn Fn(&commands::Gesture) -> bool| l.iter().find(|(_, g)| test(g)).map(|(id, _)| *id);
+        let both = list(&[("undo", "Ctrl+Z"), ("mine", "Meta+Z")]);
+        assert_eq!(exact_then_cmd(&k, true, is, find_in(both)), Some("mine"));
+        assert_eq!(exact_then_cmd(&k, true, is, find_in(list(&[("undo", "Ctrl+Z")]))), Some("undo"));
+        assert_eq!(exact_then_cmd(&k, false, is, find_in(list(&[("undo", "Ctrl+Z")]))), None);
+    }
 
     #[gpui::test]
     fn the_text_box_flyout_is_122_by_94_for_cut_copy_and_paste(cx: &mut gpui::TestAppContext) {

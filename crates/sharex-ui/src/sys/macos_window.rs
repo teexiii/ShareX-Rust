@@ -1,0 +1,265 @@
+//! Window operations GPUI does not offer, on macOS ([`super::native`]): keeping a window above the others, closing
+//! one as its close button does, resizing one about its centre, and the Edit menu's Undo and Redo in the system's own
+//! panels.
+
+use super::macos_dialogs::ns_window;
+use objc2::runtime::{AnyClass, AnyObject, NSObjectProtocol};
+use objc2::{msg_send, sel, MainThreadMarker};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSFloatingWindowLevel, NSNormalWindowLevel, NSWindow, NSWindowAnimationBehavior, NSWindowLevel, NSWindowStyleMask};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+/// What a titled window's frame adds above its client area, in points: AppKit's frame for a content rectangle with the
+/// style of a ShareX dialog (title, close and minimise buttons), less the rectangle. 0 when AppKit isn't asked from the
+/// main thread.
+pub(super) fn title_bar_height() -> f32 {
+    let Some(mtm) = MainThreadMarker::new() else { return 0.0 };
+    let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+    let frame = NSWindow::frameRectForContentRect_styleMask(content, style, mtm);
+    (frame.size.height - content.size.height).max(0.0) as f32
+}
+
+/// Moves the window's frame so its top left corner is at `(x, y)` in the coordinates of `gpui::Window::bounds` (top
+/// left origin, y down, relative to the window's display). AppKit's origin is the bottom left of the primary screen
+/// with y up, so the window's own frame is the reference: the corner moves by the difference between where GPUI says
+/// the window is and where it is asked to be (x the same way, y the other). `setFrameTopLeftPoint:` is what GPUI itself
+/// calls to put a new window at its origin. The move is made on the main thread's next turn, not now: AppKit tells GPUI
+/// the window moved at once, and GPUI can't take that inside the update that is calling this (it would log "handling
+/// move for window" and miss the move), as its own macOS `Window::resize` is spawned for the same reason. A resize asked
+/// for after this one runs after it too, and keeps the corner.
+pub(super) fn set_frame_origin(window: &gpui::Window, cx: &gpui::App, x: i32, y: i32) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(ns_window) = ns_window(window, mtm) else { return false };
+    let now = window.bounds();
+    let frame = ns_window.frame();
+    let top_left = NSPoint::new(
+        frame.origin.x + (f64::from(x) - f64::from(f32::from(now.origin.x))),
+        frame.origin.y + frame.size.height - (f64::from(y) - f64::from(f32::from(now.origin.y))),
+    );
+    cx.foreground_executor()
+        .spawn(async move {
+            ns_window.setFrameTopLeftPoint(top_left);
+        })
+        .detach();
+    true
+}
+
+/// `Topmost` (Avalonia's `NSWindow.level`): the floating level keeps the window above normal windows without
+/// activating it. A popup ShareX shows as a plain window (the Actions toolbar, a pinned image), which GPUI puts at the
+/// pop-up menu level, comes down to the floating level too, so a kept-on-top window is at the same level however it
+/// got there: opened that way or toggled off and on, as `Topmost` gives on Avalonia. Turning it off brings any window
+/// above the normal level back to it, so those popups can go behind other windows (#1508).
+pub(super) fn set_topmost(window: &gpui::Window, topmost: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(ns_window) = ns_window(window, mtm) else { return false };
+    let level = ns_window.level();
+    if let Some(new_level) = topmost_level(level, topmost) {
+        ns_window.setLevel(new_level);
+    }
+    true
+}
+
+/// Turns off the animation AppKit plays as the window closes (#1511). GPUI gives a pop-up the utility window's
+/// behaviour, which fades it out, so a window that is closed is still on screen for a moment, and a screenshot taken
+/// after it shows it. False, doing nothing, when the window has no AppKit window.
+pub(super) fn close_without_animation(window: &gpui::Window) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(ns_window) = ns_window(window, mtm) else { return false };
+    ns_window.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    true
+}
+
+/// Gives a window's content `size` (points) with its centre where it was: a window that opened centred at a first
+/// guess of its height and then sizes to its content stays centred. GPUI's `resize` (`setContentSize:`) keeps the top
+/// left corner, which left the editors' dialogs (opened 140 points high) half their growth below the middle. Like
+/// GPUI's, the frame changes on the run loop's next pass: AppKit tells GPUI of the new size at once, which must not
+/// happen inside the GPUI update that asks for it. The new origin is kept on whole device pixels.
+pub(super) fn resize_about_center(window: &gpui::Window, size: gpui::Size<gpui::Pixels>, cx: &gpui::App) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(ns_window) = ns_window(window, mtm) else { return false };
+    let scale = f64::from(window.scale_factor());
+    let (width, height) = (f64::from(f32::from(size.width)), f64::from(f32::from(size.height)));
+    cx.foreground_executor()
+        .spawn(async move {
+            let content = ns_window.contentRectForFrameRect(ns_window.frame());
+            let (x, y) = about_center((content.origin.x, content.origin.y, content.size.width, content.size.height), (width, height), scale);
+            let frame = ns_window.frameRectForContentRect(NSRect::new(NSPoint::new(x, y), NSSize::new(width, height)));
+            ns_window.setFrame_display(frame, true);
+        })
+        .detach();
+    true
+}
+
+/// The origin of a `size` rectangle with the centre of `rect` (x, y, width, height), on whole device pixels at
+/// `scale`. AppKit's origin is the bottom left corner, which doesn't change the centre.
+fn about_center(rect: (f64, f64, f64, f64), size: (f64, f64), scale: f64) -> (f64, f64) {
+    let snap = |v: f64| (v * scale).round() / scale;
+    (snap(rect.0 + (rect.2 - size.0) / 2.0), snap(rect.1 + (rect.3 - size.1) / 2.0))
+}
+
+/// Cmd+W (#1531): `performClose:` to the key window, as a Window menu's Close item sends it, which clicks the close
+/// button; a window without one (`NSWindowStyleMaskClosable`) is left alone rather than beep. AppKit asks GPUI's
+/// `windowShouldClose:`, which runs the window's `on_window_should_close` inside GPUI's app borrow, and this is called
+/// from a key binding inside that borrow too, so the close is sent on the run loop's next pass instead of now.
+pub(super) fn perform_close_key_window() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(ns_window) = NSApplication::sharedApplication(mtm).keyWindow() else { return };
+    if !ns_window.styleMask().contains(NSWindowStyleMask::Closable) {
+        return;
+    }
+    let sender: Option<&AnyObject> = None;
+    // SAFETY: `performSelector:withObject:afterDelay:` is NSObject's, on the main thread (`mtm`); `performClose:`
+    // takes a sender object, and nil is a valid one.
+    unsafe {
+        let _: () = msg_send![&*ns_window, performSelector: sel!(performClose:), withObject: sender, afterDelay: 0.0f64];
+    }
+}
+
+/// The Edit menu's Undo or Redo (#1521) when the key window is not one of GPUI's but a panel of the system's (a save or
+/// open panel): `undo:` or `redo:` down its responder chain, as a menu item with that action sends it, so the panel's
+/// text field undoes. GPUI's menu sends both items to ShareX's own text boxes instead. False, doing nothing, when the
+/// key window is GPUI's or there is none.
+pub(super) fn undo_in_system_key_window(redo: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app.keyWindow() else { return false };
+    let gpui = [c"GPUIWindow", c"GPUIPanel"].iter().filter_map(|name| AnyClass::get(name)).any(|class| window.isKindOfClass(class));
+    if gpui {
+        return false;
+    }
+    let action = if redo { sel!(redo:) } else { sel!(undo:) };
+    let nobody: Option<&AnyObject> = None;
+    // SAFETY: `sendAction:to:from:` is NSApplication's, on the main thread (`mtm`); a nil target sends the action down
+    // the key window's responder chain, and a nil sender is valid.
+    let _: bool = unsafe { msg_send![&*app, sendAction: action, to: nobody, from: nobody] };
+    true
+}
+
+/// The level a window at `level` moves to for `topmost`, or `None` when it stays where it is.
+fn topmost_level(level: NSWindowLevel, topmost: bool) -> Option<NSWindowLevel> {
+    if topmost {
+        (level != NSFloatingWindowLevel).then_some(NSFloatingWindowLevel)
+    } else {
+        (level > NSNormalWindowLevel).then_some(NSNormalWindowLevel)
+    }
+}
+
+/// `NSMainMenuWindowLevel`: the level of the menu bar.
+const MAIN_MENU_LEVEL: NSWindowLevel = 24;
+
+/// The level a window that covers the menu bar needs: above the main menu's. GPUI puts a pop-up at the pop-up menu
+/// level (101), which already is, and a window that was lowered (Stay on top turned off, [`topmost_level`]) is put back.
+fn covering_level(level: NSWindowLevel) -> NSWindowLevel {
+    level.max(MAIN_MENU_LEVEL + 1)
+}
+
+/// The style a window that covers its screen has: borderless, keeping only what keeps it from taking the app's focus
+/// (`NSWindowStyleMaskNonactivatingPanel`). GPUI gives a window without a title bar the titled style with the title bar
+/// hidden, and AppKit keeps the frame of a titled window below the menu bar (`constrainFrameRect:toScreen:`), with
+/// rounded top corners, whatever its level (#1505).
+fn covering_style(style: NSWindowStyleMask) -> NSWindowStyleMask {
+    NSWindowStyleMask::Borderless | (style & NSWindowStyleMask::NonactivatingPanel)
+}
+
+/// Makes a window cover the whole screen it is on, the menu bar included (#1505, the Region capture overlay): a
+/// borderless style, a level above the menu bar's, and the screen's whole frame, not the part below the menu bar.
+/// Runs on the main thread's next turn, not now: the new frame makes AppKit tell GPUI at once that the window moved
+/// and resized, and GPUI can't take that inside the update that is calling this (as `Window::resize` does on macOS,
+/// it is spawned). False, doing nothing, when the window has no native window or screen.
+pub(super) fn cover_screen(window: &gpui::Window, cx: &gpui::App) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(ns_window) = ns_window(window, mtm) else { return false };
+    // `NSWindow.screen` is nil for a window that isn't on a screen.
+    // SAFETY: `screen` is NSWindow's, answering `NSScreen` or nil, on the main thread (`mtm`).
+    let screen: Option<Retained<AnyObject>> = unsafe { msg_send![&*ns_window, screen] };
+    let Some(screen) = screen else { return false };
+    // SAFETY: `frame` is NSScreen's, answering its `NSRect`.
+    let frame: NSRect = unsafe { msg_send![&*screen, frame] };
+    cx.foreground_executor()
+        .spawn(async move {
+            apply_cover(&ns_window, frame);
+        })
+        .detach();
+    true
+}
+
+/// Changing the style mask of a key window takes the key from it and drops its first responder (the content view GPUI
+/// types into), so the overlay would get no keys (Escape, the arrow keys). It is made key again with the first
+/// responder it had, as GPUI does when it shows a window.
+fn apply_cover(ns_window: &NSWindow, frame: NSRect) {
+    let was_key = ns_window.isKeyWindow();
+    // SAFETY: `firstResponder` is NSWindow's, answering an `NSResponder` or nil, on the main thread.
+    let responder: Option<Retained<AnyObject>> = unsafe { msg_send![ns_window, firstResponder] };
+    ns_window.setStyleMask(covering_style(ns_window.styleMask()));
+    ns_window.setLevel(covering_level(ns_window.level()));
+    ns_window.setFrame_display(frame, true);
+    if was_key {
+        let nobody: Option<&AnyObject> = None;
+        // SAFETY: `makeKeyAndOrderFront:` takes a sender, nil is valid; `makeFirstResponder:` takes the `NSResponder`
+        // the window had (or nil) and answers whether it accepted it, on the main thread.
+        unsafe {
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: nobody];
+            if let Some(responder) = responder {
+                let _: bool = msg_send![ns_window, makeFirstResponder: &*responder];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{about_center, covering_level, covering_style, topmost_level};
+    use objc2_app_kit::NSWindowStyleMask;
+
+    /// A dialog opened 140 points high, centred at y 400, keeps that centre at 270 points (65 points lower
+    /// before), on whole device pixels.
+    #[test]
+    fn a_resize_about_the_centre_keeps_the_middle() {
+        assert_eq!(about_center((100.0, 330.0, 480.0, 140.0), (480.0, 270.0), 2.0), (100.0, 265.0));
+        assert_eq!(about_center((0.0, 0.0, 100.0, 100.0), (99.0, 99.0), 2.0), (0.5, 0.5));
+        assert_eq!(about_center((0.0, 0.0, 100.0, 100.0), (99.0, 99.0), 1.0), (1.0, 1.0));
+    }
+
+    #[test]
+    fn topmost_raises_a_normal_window_to_floating_and_back() {
+        assert_eq!(topmost_level(0, true), Some(3));
+        assert_eq!(topmost_level(3, false), Some(0));
+    }
+
+    /// A popup at kCGPopUpMenuWindowLevel (101), where GPUI puts its popups, kept on top comes down to floating, the
+    /// level it gets after Stay on top is turned off and on again.
+    #[test]
+    fn a_popup_kept_on_top_goes_to_the_floating_level() {
+        assert_eq!(topmost_level(101, true), Some(3));
+        assert_eq!(topmost_level(3, true), None);
+        assert_eq!(topmost_level(0, false), None);
+    }
+
+    /// The Actions toolbar and a pinned image are popups at the pop-up menu level; without Stay on top they go to the
+    /// normal level, so other windows can cover them (#1508).
+    #[test]
+    fn a_popup_not_kept_on_top_goes_to_the_normal_level() {
+        assert_eq!(topmost_level(101, false), Some(0));
+    }
+
+    /// The Region capture overlay (#1505) is at the pop-up menu level, above the menu bar's 24; a window that was lowered
+    /// to the normal level goes above it.
+    #[test]
+    fn a_covering_window_is_above_the_menu_bar() {
+        assert_eq!(covering_level(101), 101);
+        assert_eq!(covering_level(3), 25);
+        assert_eq!(covering_level(0), 25);
+        assert_eq!(covering_level(24), 25);
+    }
+
+    #[test]
+    fn a_covering_window_is_borderless_and_keeps_its_panel_behaviour() {
+        let popup = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView | NSWindowStyleMask::NonactivatingPanel;
+        let covering = covering_style(popup);
+        assert!(!covering.contains(NSWindowStyleMask::Titled));
+        assert!(!covering.contains(NSWindowStyleMask::FullSizeContentView));
+        assert!(covering.contains(NSWindowStyleMask::NonactivatingPanel));
+        assert_eq!(covering_style(NSWindowStyleMask::Titled | NSWindowStyleMask::Closable), NSWindowStyleMask::Borderless);
+    }
+}

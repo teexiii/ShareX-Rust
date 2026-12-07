@@ -703,6 +703,8 @@ pub fn run(options: StartOptions, cx: &mut App) {
 pub fn run_detected(options: StartOptions, startup: sharex_core::paths::PersonalPathStartup, cx: &mut App) {
     // X11: the screen's size as GPUI saw it, for the overlays' scale (#1442).
     sharex_ui::native::connect_x11_early();
+    // X11: GPUI's scale, for the windows that place themselves from the monitors' rects (#1490).
+    let gpui_x11_scale = sharex_region::overlay::remember_gpui_scale(cx);
     // The Image Editor's effects draw their text through the Photo editor's glyph pipeline, as SkiaSharp draws it.
     sharex_photo_editor::effect_text::install();
     let paths = startup.paths;
@@ -714,6 +716,9 @@ pub fn run_detected(options: StartOptions, startup: sharex_core::paths::Personal
     }
     startup_log::write(&paths, startup.detection_method.as_ref().map(ToString::to_string));
     startup_log::write_flags(&options, &paths);
+    if let Some(scale) = gpui_x11_scale {
+        log::info!("X11: GPUI's scale is {scale}; windows placed from the monitors use it");
+    }
     // Linux and macOS: the passwords and tokens C# saves encrypted go to the system's secret store, not the file
     // (#1282). Asked for at the first save, so it costs the start nothing.
     if !paths.sandbox {
@@ -722,11 +727,10 @@ pub fn run_detected(options: StartOptions, startup: sharex_core::paths::Personal
     let state = AppState::load(paths);
     // `CleanupManager.CleanupAsync`: the oldest settings backups and log files, off the start's path.
     let (cleanup_paths, cleanup_config) = (state.paths.clone(), state.config.clone());
-    cx.background_executor()
-        .spawn(async move {
-            sharex_core::cleanup::cleanup(&cleanup_paths, &cleanup_config);
-        })
-        .detach();
+    sharex_ui::large_stack::spawn("startup-cleanup", move || {
+        sharex_core::cleanup::cleanup(&cleanup_paths, &cleanup_config);
+    })
+    .detach();
     state.paths.create_folders(&state.screenshots_folder());
     integration::register_missing_file_types(state.paths.portable, state.paths.sandbox);
     let silent = options.silent || state.config.silent_run;
@@ -1089,6 +1093,8 @@ pub fn apply_language(cx: &mut App) {
     let code = language_code(AppState::get(cx).config.language);
     let selected = sharex_l10n::set_language(&code);
     log::info!("language: {selected}");
+    // The macOS Edit menu, in the new language (#1521).
+    sharex_ui::edit_menu::set(cx);
     cx.refresh_windows();
 }
 

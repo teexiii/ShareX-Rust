@@ -201,6 +201,8 @@ pub(crate) fn open(services: PhotoEditorServices, task: Option<TaskSlot>, cx: &m
         window.set_window_title(&title);
         // Its text boxes' Cut, Copy and Paste flyout is `PhotoEditorTheme`'s, not Fluent's.
         sharex_ui::text_menu::set_flyout_look(window, cx, true, crate::menu_bar::text_box_flyout_look);
+        // Cmd+W is its own Close (Ctrl+W, D161), which closes the document rather than the window (#1531).
+        sharex_ui::close_shortcut::leave_to_window(window, cx);
         let settings_panels = settings.panels.clone();
         let (settings_foreground, settings_background) = (settings.foreground.clone(), settings.background.clone());
         // `Settings.Swatches.AddRange(DefaultSwatches)` when the window opens with none.
@@ -1314,7 +1316,7 @@ impl PhotoEditorWindow {
         let (x, y) = self.canvas_point(e.position);
         let notches = sharex_ui::wheel::notches(e.delta, e.modifiers.shift);
         let view = &mut self.docs[i].view;
-        match crate::wheel::wheel_action(notches, e.modifiers.control || e.modifiers.alt, e.modifiers.shift) {
+        match crate::wheel::wheel_action(notches, crate::menu_bar::ctrl_held(&e.modifiers) || e.modifiers.alt, e.modifiers.shift) {
             crate::wheel::WheelAction::Zoom(f) => view.zoom_at(view.zoom * f, (x as f64, y as f64)),
             crate::wheel::WheelAction::Pan(dx, dy) => view.pan = (view.pan.0 + dx, view.pan.1 + dy),
         }
@@ -1747,7 +1749,7 @@ impl Render for PhotoEditorWindow {
                     cx.stop_propagation();
                     v.menu_keys.keys.window_took_key();
                     v.end_text_editing_now(false, window, cx);
-                } else if k.key == "enter" && k.modifiers.control {
+                } else if k.key == "enter" && crate::menu_bar::ctrl_held(&k.modifiers) {
                     cx.stop_propagation();
                     v.menu_keys.keys.window_took_key();
                     v.end_text_editing_now(true, window, cx);

@@ -837,10 +837,20 @@ impl Pages {
                     move |cx| t.overrides("UseDefaultCaptureSettings", cx) && t.shown(cx).capture().capture_transparent,
                 ),
                 self.check(m::TaskSettingsWindow_CaptureClientAreaForWindowCaptures, "CaptureSettings.CaptureClientArea", g),
-                self.check(m::TaskSettingsWindow_HideTaskbarWhenItIntersectsACapturedWindow, "CaptureSettings.CaptureAutoHideTaskbar", g),
-                self.check(m::TaskSettingsWindow_AutomaticallyHideDesktopIcons, "CaptureSettings.CaptureAutoHideDesktopIcons", g),
-                self.check(m::TaskSettingsWindow_HDRScreenshotColorCorrector, "CaptureSettings.HDRScreenshotColorCorrection", g),
-            ],
+            ]
+            .into_iter()
+            // The taskbar, the desktop icons and the HDR correction are Windows calls; elsewhere they do nothing
+            // (D164, #1532).
+            .chain(
+                optional_capture_checks(
+                    sharex_capture::CAN_HIDE_TASKBAR,
+                    sharex_capture::CAN_HIDE_DESKTOP_ICONS,
+                    sharex_capture::CAN_CORRECT_HDR,
+                )
+                .into_iter()
+                .map(|(label, path)| self.check(label, path, g)),
+            )
+            .collect(),
         ));
 
         let ui_region = ui.clone();
@@ -1618,6 +1628,7 @@ impl Pages {
     ) -> Row {
         let t = self.t;
         let ui = ui.clone();
+        let text = row_label_text(label, crate::sys::CMD_CLICK_LABELS);
         Row::Custom(Rc::new(move |window, cx| {
             let is_enabled = enabled(cx);
             let p = Theme::get(cx).palette.clone();
@@ -1639,7 +1650,7 @@ impl Pages {
                 .min_w(px(300.0))
                 .flex_1()
                 .child({
-                    let input = sharex_ui::text_menu::input(disabled_text(sharex_ui::a11y::text_input(frame_input(&input_state), tr(label)), is_enabled, &p), &input_state);
+                    let input = sharex_ui::text_menu::input(disabled_text(sharex_ui::a11y::text_input(frame_input(&input_state), text), is_enabled, &p), &input_state);
                     match &code_menu {
                         Some(entries) => input.code_menu(entries.clone()),
                         None => input,
@@ -1650,12 +1661,22 @@ impl Pages {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(sharex_ui::settings::row_label(210.0, hsla(fg)).child(tr(label)))
+                .child(sharex_ui::settings::row_label(210.0, hsla(fg)).child(text))
                 .child(div().flex_1().flex().child(control))
                 .into_any_element()
         }))
-        .search_text([tr(label)])
+        .search_text([text])
     }
+}
+
+/// A text row's label. The screen color picker's Format (Ctrl + click) row names Cmd on macOS, where the picker takes
+/// Cmd+click (`Modifiers::secondary`), in English only: other languages keep their translation (D172).
+fn row_label_text(label: Key, cmd_click: bool) -> &'static str {
+    let text = tr(label);
+    if cmd_click && label == m::TaskSettingsWindow_FormatCtrlPlusClick && text == "Format (Ctrl + click):" {
+        return "Format (Cmd + click):";
+    }
+    text
 }
 
 const PNG_FILTER_ENTRIES: &[(&str, Key)] = &[
@@ -2319,6 +2340,34 @@ fn remove_uploader_filter(task: &mut TaskSettings, defaults: &TaskSettings, inde
     }
 }
 
+/// Capture page check boxes backed by platform-specific capabilities in `sharex_capture` (D164, #1532).
+fn optional_capture_checks(
+    can_hide_taskbar: bool,
+    can_hide_desktop_icons: bool,
+    can_correct_hdr: bool,
+) -> Vec<(Key, &'static str)> {
+    let mut checks = Vec::new();
+    if can_hide_taskbar {
+        checks.push((
+            m::TaskSettingsWindow_HideTaskbarWhenItIntersectsACapturedWindow,
+            "CaptureSettings.CaptureAutoHideTaskbar",
+        ));
+    }
+    if can_hide_desktop_icons {
+        checks.push((
+            m::TaskSettingsWindow_AutomaticallyHideDesktopIcons,
+            "CaptureSettings.CaptureAutoHideDesktopIcons",
+        ));
+    }
+    if can_correct_hdr {
+        checks.push((
+            m::TaskSettingsWindow_HDRScreenshotColorCorrector,
+            "CaptureSettings.HDRScreenshotColorCorrection",
+        ));
+    }
+    checks
+}
+
 fn pages(
     t: Target,
     filters_editor: &Entity<UploaderFiltersEditorState>,
@@ -2353,7 +2402,10 @@ fn pages(
     pages.push(child(p.uploader_filters_page(filters_editor)));
     pages.push(p.tools_page(ui));
     pages.push(child(p.image_editor_page()));
-    pages.push(child(p.mouse_highlighter_page(ui)));
+    // Only where the highlighter can run (D164, #1532).
+    if crate::menus::job_offered(sharex_core::enums::HotkeyType::MouseHighlighter) {
+        pages.push(child(p.mouse_highlighter_page(ui)));
+    }
     pages.push(p.actions_page(actions));
     pages.push(p.watch_folders_page(watch_folders));
     pages.push(p.advanced_page());
@@ -2466,6 +2518,47 @@ fn index_or_first(index: i32, count: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// D172: the picker's Ctrl+click format row names Cmd where the picker takes Cmd+click, and only in English.
+    #[test]
+    fn the_picker_format_row_names_cmd_on_macos() {
+        let key = m::TaskSettingsWindow_FormatCtrlPlusClick;
+        assert_eq!(row_label_text(key, false), tr(key));
+        if tr(key) == "Format (Ctrl + click):" {
+            assert_eq!(row_label_text(key, true), "Format (Cmd + click):");
+        }
+        assert_eq!(row_label_text(m::TaskSettingsWindow_Format, true), tr(m::TaskSettingsWindow_Format));
+    }
+
+    /// D164 (#1532): the taskbar, desktop icon and HDR options follow `sharex_capture`'s capability constants.
+    #[test]
+    fn windows_capture_options_are_shown_on_windows_only() {
+        assert_eq!(
+            optional_capture_checks(true, true, true),
+            vec![
+                (
+                    m::TaskSettingsWindow_HideTaskbarWhenItIntersectsACapturedWindow,
+                    "CaptureSettings.CaptureAutoHideTaskbar",
+                ),
+                (
+                    m::TaskSettingsWindow_AutomaticallyHideDesktopIcons,
+                    "CaptureSettings.CaptureAutoHideDesktopIcons",
+                ),
+                (
+                    m::TaskSettingsWindow_HDRScreenshotColorCorrector,
+                    "CaptureSettings.HDRScreenshotColorCorrection",
+                ),
+            ]
+        );
+        assert!(optional_capture_checks(false, false, false).is_empty());
+        assert_eq!(
+            optional_capture_checks(false, false, true),
+            vec![(
+                m::TaskSettingsWindow_HDRScreenshotColorCorrector,
+                "CaptureSettings.HDRScreenshotColorCorrection",
+            )]
+        );
+    }
     use chrono::TimeZone as _;
 
     #[test]

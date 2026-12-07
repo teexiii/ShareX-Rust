@@ -284,7 +284,7 @@ fn popup_pixel(v: f32) -> i32 {
 /// The monitors in desktop pixels, with their work areas where the system reports them.
 pub(crate) fn screens() -> Vec<Screen> {
     let work_areas = crate::sys::monitor_work_areas();
-    sharex_capture::monitors()
+    sharex_region::overlay::gpui_monitors()
         .unwrap_or_default()
         .iter()
         .map(|m| {
@@ -299,9 +299,9 @@ pub(crate) fn screens() -> Vec<Screen> {
 }
 
 /// Global logical coordinates to desktop pixels, through the monitor that holds the point.
-fn to_physical(p: gpui::Point<Pixels>) -> Option<(i32, i32)> {
+pub(crate) fn to_physical(p: gpui::Point<Pixels>) -> Option<(i32, i32)> {
     let (x, y) = (f32::from(p.x), f32::from(p.y));
-    let monitors = sharex_capture::monitors().unwrap_or_default();
+    let monitors = sharex_region::overlay::gpui_monitors().unwrap_or_default();
     let m = monitors
         .iter()
         .find(|m| x >= m.logical.0 && x < m.logical.0 + m.logical.2 && y >= m.logical.1 && y < m.logical.1 + m.logical.3)
@@ -315,14 +315,14 @@ fn to_physical(p: gpui::Point<Pixels>) -> Option<(i32, i32)> {
 /// monitor; a window created elsewhere and moved there by hand while GPUI is busy makes it panic (its display changed
 /// in the middle of an event).
 pub(crate) fn placement(physical: (i32, i32), size: gpui::Size<Pixels>, cx: &App) -> Option<(Bounds<Pixels>, Option<gpui::DisplayId>)> {
-    let monitors = sharex_capture::monitors().unwrap_or_default();
+    let monitors = sharex_region::overlay::gpui_monitors().unwrap_or_default();
     let m = monitors.iter().find(|m| m.bounds.contains(physical.0, physical.1)).or(monitors.first())?;
     Some(placement_on(m, physical, size, cx))
 }
 
 /// [`placement`] on the monitor `m`, which need not hold `physical` (a window that mostly lies on `m`).
 pub(crate) fn placement_on(m: &sharex_capture::MonitorInfo, physical: (i32, i32), size: gpui::Size<Pixels>, cx: &App) -> (Bounds<Pixels>, Option<gpui::DisplayId>) {
-    let scale = m.scale_factor.max(0.1);
+    let scale = crate::notification::desktop_scale(m);
     let displays = cx.displays();
     let all: Vec<Bounds<Pixels>> = displays.iter().map(|d| d.bounds()).collect();
     let ids: Vec<u64> = displays.iter().map(|d| u64::from(d.id())).collect();
@@ -529,10 +529,10 @@ fn open(cx: &mut App) {
     let opened = cx.open_window(options, move |window, cx| {
         window.set_window_title(&title);
         // A plain popup without Windows 11's frame, activated (`Activate()`), where GPUI placed it.
-        crate::platform::make_menu_popup(window, true, None, cx);
-        if !topmost {
-            crate::platform::set_topmost(window, false);
-        }
+        crate::platform::make_popup(window, true, None, topmost, cx);
+        // On top, or at the normal level so other windows can cover it: on macOS the floating level, as after Stay
+        // on top is turned off and on again; on Windows `make_popup` above settles it after the update.
+        crate::platform::set_topmost(window, topmost);
         // The same on X11 (nothing elsewhere), as Avalonia's X11 backend gives a window without decorations and
         // `ShowInTaskbar="False"`: no frame, off the taskbar and the pager, above the others only with Stay on top. Its
         // size is fixed (`set_placed_window_rect` below), so a tiling window manager floats it.
@@ -776,6 +776,7 @@ impl ActionsToolbarWindow {
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {
+            crate::platform::note_opened_without_focus(window, cx);
             // A plain popup without the Windows 11 frame, where GPUI placed it; it never takes the focus. Its exact
             // place and size follow after this event.
             crate::platform::make_menu_popup(window, false, None, cx);

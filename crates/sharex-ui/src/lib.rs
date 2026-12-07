@@ -7,6 +7,8 @@ pub mod auto_complete;
 pub mod border;
 pub mod code_menu;
 pub mod color_picker;
+pub mod close_shortcut;
+pub mod edit_menu;
 pub mod combo;
 pub mod date_picker;
 pub mod controls;
@@ -22,6 +24,7 @@ pub mod flyout;
 pub mod focus;
 pub mod form;
 pub mod list_item;
+pub mod keys;
 pub mod numeric;
 pub mod open_dialog;
 pub mod own_frame;
@@ -35,6 +38,7 @@ pub mod hairline;
 pub mod layout_round;
 pub mod line_text;
 pub mod icon;
+pub mod large_stack;
 pub mod launch;
 pub mod menu;
 pub mod message_box;
@@ -119,6 +123,7 @@ impl Theme {
         cx.set_global(Theme::new(kind));
         text_selection::init(cx);
         text_undo::init(cx);
+        close_shortcut::init(cx);
     }
 }
 

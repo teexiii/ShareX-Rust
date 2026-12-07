@@ -95,6 +95,8 @@ pub fn show(cx: &mut App) {
         let options = overlay_window_options(style, if style == OverlayStyle::LayerShell { layer_bounds } else { bounds }, display_id, true);
         let title = title.clone();
         cx.open_window(options, move |window, cx| {
+            // macOS: the whole display, menu bar included, not the part below it (#1505).
+            sharex_ui::native::cover_screen(window, cx);
             window.set_window_title(&title);
             let view = cx.new(|cx| MonitorTestWindow::new(window, cx));
             // `Activate(); Focus();`
@@ -321,11 +323,16 @@ impl MonitorTestWindow {
         }
         self.rendering = true;
         cx.spawn_in(window, async move |this, cx| {
-            let image = cx.background_executor().spawn(async move { render_image(key, device) }).await;
+            let outcome = sharex_ui::large_stack::spawn("monitor-test-render", move || render_image(key, device)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.rendering = false;
-                if let Some(old) = this.image.replace(Rendered { key, size: device, image }) {
-                    let _ = window.drop_image(old.image);
+                match outcome {
+                    Ok(image) => {
+                        if let Some(old) = this.image.replace(Rendered { key, size: device, image }) {
+                            let _ = window.drop_image(old.image);
+                        }
+                    }
+                    Err(e) => log::error!("{e}"),
                 }
                 cx.notify();
             });

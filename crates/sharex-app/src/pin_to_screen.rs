@@ -189,7 +189,7 @@ pub fn pin(image: RgbaImage, location: Option<(i32, i32)>, task: &TaskSettings, 
         (None, None) => (0, 0),
     };
     // Like ShareX 21, 100% shows the image pixel for pixel, so sizes come from the scale of the monitor it goes on.
-    let scaling = sharex_capture::monitors()
+    let scaling = sharex_region::overlay::gpui_monitors()
         .ok()
         .and_then(|ms| ms.into_iter().find(|m| m.bounds.contains(anchor.0, anchor.1)))
         .map_or(1.0, |m| m.scale_factor);
@@ -226,10 +226,10 @@ pub fn pin(image: RgbaImage, location: Option<(i32, i32)>, task: &TaskSettings, 
     let opened = cx.open_window(options, move |window, cx| {
         window.set_window_title(&title);
         // A plain popup at exactly these desktop pixels, without Windows 11's frame.
-        crate::platform::make_menu_popup(window, true, Some((x, y, w, h)), cx);
-        if !top_most {
-            crate::platform::set_topmost(window, false);
-        }
+        crate::platform::make_popup(window, true, Some((x, y, w, h)), top_most, cx);
+        // On top, or at the normal level so other windows can cover it: on macOS the floating level, as after Stay
+        // on top is turned off and on again; on Windows `make_popup` above settles it after the update.
+        crate::platform::set_topmost(window, top_most);
         // The same on X11 (nothing elsewhere): no frame, off the taskbar, on top, and moved to its place, which the
         // window manager doesn't take from GPUI (#1169).
         sharex_ui::native::make_frameless(window, top_most);
@@ -435,7 +435,7 @@ impl PinnedImage {
         let handle = window.window_handle();
         let options = self.options.clone();
         let owner = sharex_ui::native::placed_owner(window);
-        let owner_rect = crate::platform::placed_window_rect(window);
+        let owner_rect = crate::platform::owner_rect(window);
         let display = window.display(cx).map(|d| d.id());
         cx.defer(move |cx| {
             let applied = this.clone();
@@ -523,7 +523,7 @@ impl PinnedImage {
         };
         let direction = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { return };
         let m = e.modifiers;
-        if m.control {
+        if sharex_ui::keys::ctrl_held(&m) {
             self.change_opacity(direction * self.options.opacity_step.max(1), cx);
         } else if !m.shift && !m.alt && !m.platform {
             self.change_scale(direction * self.options.scale_step.max(1), window, cx);
@@ -539,7 +539,7 @@ impl PinnedImage {
             }
             return cx.stop_propagation();
         }
-        if k.modifiers.control && k.key == "c" {
+        if sharex_ui::keys::ctrl_held(&k.modifiers) && k.key == "c" {
             self.copy();
             return cx.stop_propagation();
         }
@@ -552,7 +552,7 @@ impl PinnedImage {
         if self.minimized {
             return;
         }
-        if k.modifiers.control {
+        if sharex_ui::keys::ctrl_held(&k.modifiers) {
             self.change_opacity(direction * self.options.opacity_step.max(1), cx);
         } else {
             self.change_scale(direction * self.options.scale_step.max(1), window, cx);

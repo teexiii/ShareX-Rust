@@ -13,9 +13,30 @@ fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
 }
 
 pub use sharex_ui::native::{
-    native_handle, owner, placed_owner, placed_window_rect, set_owner, set_placed_window_rect, set_topmost, set_window_rect,
+    native_handle, owner, owner_rect, placed_owner, placed_window_rect, set_owner, set_placed_window_rect, set_topmost, set_window_rect,
     system_handle, window_rect, Owner,
 };
+
+/// The windows opened without the focus (`WindowOptions::focus` false: Scrolling capture's, toasts, the After
+/// upload window, the recording's border), which nothing brings to the front for having just opened
+/// (`tray_menu::bring_new_windows_forward`).
+#[derive(Default)]
+struct OpenedWithoutFocus(Vec<gpui::WindowId>);
+impl gpui::Global for OpenedWithoutFocus {}
+
+/// Records that `window`, being opened, was opened without the focus.
+pub fn note_opened_without_focus(window: &Window, cx: &mut App) {
+    let id = window.window_handle().window_id();
+    let open: Vec<_> = cx.windows().iter().map(|w| w.window_id()).collect();
+    let noted = &mut cx.default_global::<OpenedWithoutFocus>().0;
+    noted.retain(|w| open.contains(w));
+    noted.push(id);
+}
+
+/// Whether the window was opened without the focus ([`note_opened_without_focus`]).
+pub fn opened_without_focus(window: gpui::WindowId, cx: &App) -> bool {
+    cx.try_global::<OpenedWithoutFocus>().is_some_and(|noted| noted.0.contains(&window))
+}
 
 /// Shows or hides a window without closing it. Returns whether the window was visible before hiding. On Windows the
 /// window shows or hides right after the current app update (`sys::show_later`, #1039).
@@ -63,6 +84,13 @@ pub fn show_window(window: &mut Window, cx: &App) {
 /// place take effect right after the current app update (`sys::place_popup`, #416); open the window on the display
 /// that holds `rect` (`display_id`) so it starts out close to it.
 pub fn make_menu_popup(window: &mut Window, activate: bool, rect: Option<(i32, i32, i32, i32)>, cx: &App) {
+    make_popup(window, activate, rect, true, cx);
+}
+
+/// [`make_menu_popup`] for a popup that is top-most only when `topmost` (the Actions toolbar and a pinned image with
+/// Stay on top off): on Windows the deferred move puts it `HWND_NOTOPMOST` instead, which a [`set_topmost`] call
+/// inside the update would lose, as the move comes after it. Elsewhere `topmost` is left to [`set_topmost`].
+pub fn make_popup(window: &mut Window, activate: bool, rect: Option<(i32, i32, i32, i32)>, topmost: bool, cx: &App) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Graphics::Dwm::{
@@ -89,14 +117,14 @@ pub fn make_menu_popup(window: &mut Window, activate: bool, rect: Option<(i32, i
             SetWindowLongPtrW(h, GWL_STYLE, (WS_POPUP | visible_bit) as isize);
             let rect = rect.or(have.then(|| (visible.left, visible.top, visible.right - visible.left, visible.bottom - visible.top)));
             // Activated with the move: an activation reports the modifier keys to GPUI, which fails inside the update.
-            crate::sys::place_popup(h as isize, rect, activate, cx);
+            crate::sys::place_popup(h as isize, rect, activate, topmost, cx);
             DwmSetWindowAttribute(h, DWMWA_NCRENDERING_POLICY as u32, &policy as *const _ as _, 4);
             DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR as u32, &none as *const u32 as _, 4);
             DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &corners as *const _ as _, 4);
         }
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = (window, activate, rect, cx);
+    let _ = (window, activate, rect, topmost, cx);
 }
 
 /// Makes a window a notification: a plain topmost popup at `rect` (desktop pixels: x, y, width, height) that never
@@ -290,7 +318,7 @@ pub fn logical_work_area(monitor: &sharex_capture::MonitorInfo) -> Option<gpui::
 /// [`logical_work_area`] of the primary monitor; nothing is enumerated where the desktop gives no work area.
 pub fn primary_logical_work_area() -> Option<gpui::Bounds<gpui::Pixels>> {
     sharex_ui::native::work_area()?;
-    let monitors = sharex_capture::monitors().ok()?;
+    let monitors = sharex_region::overlay::gpui_monitors().ok()?;
     monitors.iter().find(|m| m.primary).or(monitors.first()).and_then(logical_work_area)
 }
 

@@ -310,13 +310,13 @@ fn download_then_upload(item_id: u64, url: String, path: PathBuf, kind: DataKind
     let state = AppState::get(cx);
     let cancel = state.tasks.iter().find(|t| t.id == item_id).and_then(|t| t.upload_cancel.clone()).unwrap_or_default();
     let download_job = Job { progress: None, cancel, proxy: job_proxy(&state.config), known_hosts: None, early_url: None };
-    let work = cx.background_executor().spawn(async move {
+    let work = sharex_ui::large_stack::spawn("upload-download-source", move || {
         let data = sharex_uploaders::http::download_file(&download_job, &url, &path).and_then(|_| Ok(std::fs::read(&path)?));
         let image = data.as_ref().ok().filter(|_| kind == DataKind::Image).and_then(|d| image::load_from_memory(d).ok()).map(|i| Arc::new(i.to_rgba8()));
         (data.map_err(|e| e.to_string()), image)
     });
     cx.spawn(async move |cx| {
-        let (data, image) = work.await;
+        let (data, image) = work.await.unwrap_or_else(|e| (Err(e.to_string()), None));
         cx.update(|cx| match data {
             // `if (!StopRequested)` after `DoThreadJob`: a task stopped (or removed) while its file was read neither uploads
             // nor opens a window.
@@ -532,7 +532,7 @@ fn begin(
     }
     let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(crate::upload_dialogs::AppInteraction::new(cx));
     let secrets = AppState::get(cx).secrets.clone();
-    let work = cx.background_executor().spawn(async move {
+    let work = sharex_ui::large_stack::spawn("upload-task", move || {
         let started = std::time::Instant::now();
         // A downloaded image, for the task thumbnail.
         let mut downloaded_image = None;
@@ -645,7 +645,9 @@ fn begin(
     })
     .detach();
     cx.spawn(async move |cx| {
-        let (result, elapsed, cancelled, downloaded_image, routed) = work.await;
+        let (result, elapsed, cancelled, downloaded_image, routed) = work.await.unwrap_or_else(|e| {
+            (UploadResult { errors: vec![e.to_string()], ..Default::default() }, 0, false, None, None)
+        });
         let (host, route_tags) = final_route(routed.as_ref(), host, route_tags);
         let last_progress = *progress.lock().unwrap();
         // `ThreadDoWork`: a URL copied early that the upload never got (stopped, or no URL) is taken off the clipboard,
@@ -743,9 +745,35 @@ impl UploadRefusal {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DISABLE_UPLOAD_POLICY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn disable_upload_policy() -> bool {
+    #[cfg(test)]
+    if let Some(policy) = TEST_DISABLE_UPLOAD_POLICY.with(std::cell::Cell::get) {
+        return policy;
+    }
+    sharex_core::sys::disable_upload_policy()
+}
+
+#[cfg(test)]
+pub(crate) fn with_disable_upload_policy_for_test<R>(policy: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DISABLE_UPLOAD_POLICY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_DISABLE_UPLOAD_POLICY.with(|c| c.replace(Some(policy)));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// `SystemOptions.DisableUpload` and `ApplicationConfig.DisableUpload`.
 pub(crate) fn disable_upload_flags(cx: &App) -> (bool, bool) {
-    (sharex_core::sys::disable_upload_policy(), AppState::get(cx).config.disable_upload)
+    (disable_upload_policy(), AppState::get(cx).config.disable_upload)
 }
 
 /// Whether the menus leave out their upload entries: the `DisableUpload` system policy (`MainMenuBuilder`'s
@@ -760,15 +788,38 @@ fn menus_hide_uploads(system_disabled: bool, setting_disabled: bool) -> bool {
     system_disabled || setting_disabled
 }
 
+/// Whether Destination settings and Custom uploader settings are shown and can open: unless the `DisableUpload`
+/// system policy is on (`MainMenuBuilder`'s `uploadsEnabled`). Unlike the upload menus (D149), the Disable upload
+/// setting leaves them available so destinations and custom uploaders can be inspected and prepared (#1536).
+pub(crate) fn uploader_settings_enabled(cx: &App) -> bool {
+    let (system_disabled, setting_disabled) = disable_upload_flags(cx);
+    uploader_settings_allowed(system_disabled, setting_disabled)
+}
+
+pub(crate) fn uploader_settings_allowed(system_disabled: bool, _setting_disabled: bool) -> bool {
+    !system_disabled
+}
+
 /// Whether a window may offer an upload: neither flag is on.
 pub(crate) fn upload_offered(system_disabled: bool, setting_disabled: bool) -> bool {
     !system_disabled && !setting_disabled
 }
 
+/// `TaskHelpers.IsUploadAllowed`: returns `true` when uploads are allowed, or shows the refusal message box and
+/// returns `false`.
+pub(crate) fn is_upload_allowed(cx: &mut App) -> bool {
+    let (system_disabled, setting_disabled) = disable_upload_flags(cx);
+    let Some(refusal) = refusal(system_disabled, setting_disabled) else {
+        return true;
+    };
+    crate::message_box::show_over_active(refusal_message_box(refusal), |_, _, _| {}, cx);
+    false
+}
+
 /// The text `IsUploadAllowed` would show, for an upload with no window (`sharex upload`). `None` when uploads are
 /// allowed.
 pub fn disabled_upload_message(setting_disabled: bool) -> Option<&'static str> {
-    refusal(sharex_core::sys::disable_upload_policy(), setting_disabled).map(UploadRefusal::message)
+    refusal(disable_upload_policy(), setting_disabled).map(UploadRefusal::message)
 }
 
 /// The system policy wins, then the setting.
@@ -1671,6 +1722,14 @@ mod tests {
         assert!(menus_hide_uploads(true, false));
         // The Disable upload setting too, which C# leaves the menus showing for (D149).
         assert!(menus_hide_uploads(false, true));
+        assert!(menus_hide_uploads(true, true));
+
+        // Destination settings and Custom uploader settings follow `SystemOptions.DisableUpload` only, so they still
+        // open while the user's Disable upload setting is on (#1536).
+        assert!(uploader_settings_allowed(false, false));
+        assert!(uploader_settings_allowed(false, true));
+        assert!(!uploader_settings_allowed(true, false));
+        assert!(!uploader_settings_allowed(true, true));
     }
 
     #[test]

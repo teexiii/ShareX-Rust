@@ -1,7 +1,8 @@
 //! Window operations GPUI does not offer, for dialogs: who owns a window, keeping it on top or off the taskbar,
 //! disabling its owner, and its place in desktop pixels. Windows has them all; on X11 the windows ShareX places itself
-//! (a pinned image and its options window) have them through the `placed_` functions (`super::x11`); elsewhere they do
-//! nothing (and say so in their return value) and the caller falls back on what GPUI does.
+//! (a pinned image and its options window) have them through the `placed_` functions (`super::x11`); macOS keeps a
+//! window on top (`super::macos_window`); elsewhere they do nothing (and say so in their return value) and the caller
+//! falls back on what GPUI does.
 
 use gpui::{App, Window};
 
@@ -53,6 +54,48 @@ pub fn close_windows_through_gpui(cx: &mut App) {
     let _ = cx;
 }
 
+/// The platform's shortcut that closes the key window ([`crate::close_shortcut`], #1531): Cmd+W on macOS, where a
+/// Window menu's Close item has it; none elsewhere (the C# app has none, and Alt+F4 is the system's own).
+pub const CLOSE_WINDOW_KEYS: Option<&str> = if cfg!(target_os = "macos") { Some("cmd-w") } else { None };
+
+/// Closes the app's key window as its close button does, so the window's `on_window_should_close` still saves or asks
+/// first; a window without a close button (a capture overlay, a pinned image) is left alone. Only macOS binds a
+/// shortcut to this ([`CLOSE_WINDOW_KEYS`]); elsewhere it does nothing.
+pub fn close_key_window_like_close_button() {
+    #[cfg(target_os = "macos")]
+    super::macos_window::perform_close_key_window();
+}
+
+/// Whether the system shows an application menu bar, where ShareX puts an Edit menu ([`crate::edit_menu`], #1521):
+/// macOS only.
+pub const HAS_APP_MENU_BAR: bool = cfg!(target_os = "macos");
+
+/// The Edit menu's Undo (`redo` false) or Redo for a system panel that is the key window (a save or open panel), whose
+/// text field would not get it from GPUI's menu. True when it went there; false, doing nothing, when the key window is
+/// ShareX's own or there is no menu bar.
+pub fn undo_in_system_panel(redo: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_window::undo_in_system_key_window(redo);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = redo;
+        false
+    }
+}
+
+/// Closes a window without the system's closing animation, so that it is off the screen as soon as it is closed (#1511,
+/// the transparent region capture's selection windows, which a screenshot follows): on macOS GPUI's pop-ups fade out.
+/// Elsewhere it does nothing, as a window has no such animation to wait for. Returns false when it did nothing.
+pub fn close_without_animation(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_window::close_without_animation(window);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
 /// Keeps a window above the others (`Topmost`). Like Avalonia, this does not activate it.
 pub fn set_topmost(window: &mut Window, topmost: bool) {
     #[cfg(windows)]
@@ -66,10 +109,16 @@ pub fn set_topmost(window: &mut Window, topmost: bool) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if !super::macos_window::set_topmost(window, topmost) {
+        log::warn!("always on top: the window has no AppKit window yet");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
+        // The Actions toolbar and a pinned image call this on every open; X11 keeps them above through
+        // `make_frameless` and `set_placed_topmost`, so this isn't worth a warning each time.
         let _ = (window, topmost);
-        log::warn!("always on top is not supported on this platform yet");
+        log::debug!("always on top is not supported on this platform yet");
     }
 }
 
@@ -293,6 +342,18 @@ pub fn resize_window(window: &mut Window, size: gpui::Size<gpui::Pixels>) {
     }
 }
 
+/// [`resize_window`] for a window that opened centred and now takes its content's size: on macOS its centre stays
+/// where it opened (GPUI's resize keeps the top left corner there, and ShareX can't move a window by desktop
+/// coordinates on macOS, [`window_rect`]). Elsewhere it is [`resize_window`].
+pub fn resize_window_about_center(window: &mut Window, size: gpui::Size<gpui::Pixels>, cx: &App) {
+    #[cfg(target_os = "macos")]
+    if super::macos_window::resize_about_center(window, size, cx) {
+        return;
+    }
+    let _ = cx;
+    resize_window(window, size);
+}
+
 /// A rectangle in desktop pixels: x, y, width, height.
 pub type Rect = (i32, i32, i32, i32);
 
@@ -408,6 +469,59 @@ pub fn placed_window_rect(window: &Window) -> Option<Rect> {
     window_rect(window)
 }
 
+/// Whether the rectangle of a window that another is centred on ([`owner_rect`]) is in GPUI's points, the unit of
+/// `Window::bounds`, rather than in desktop pixels: on macOS, which has no desktop pixels. Elsewhere the rectangle is
+/// in the pixels of the window system (Windows, X11).
+pub const OWNER_RECT_IN_POINTS: bool = cfg!(target_os = "macos");
+
+/// The rectangle of a window another window is centred on (`WindowStartupLocation.CenterOwner`,
+/// [`crate::window_place::centered_on_owner`]): [`placed_window_rect`] (Windows, X11), and on macOS, which tells GPUI
+/// where a window is but has no desktop pixels, the window's frame from GPUI (`Window::bounds`, in points, the
+/// title bar included, relative to its display as GPUI places windows). `None` on Wayland, which tells no client where
+/// its windows are, so a dialog there is centred on the screen.
+pub fn owner_rect(window: &Window) -> Option<Rect> {
+    placed_window_rect(window).or_else(|| gpui_frame(window))
+}
+
+/// The window's frame as GPUI has it, where that is a window rectangle (macOS); `None` elsewhere.
+fn gpui_frame(window: &Window) -> Option<Rect> {
+    #[cfg(target_os = "macos")]
+    {
+        let bounds = window.bounds();
+        let round = |v: gpui::Pixels| f32::from(v).round() as i32;
+        Some((round(bounds.origin.x), round(bounds.origin.y), round(bounds.size.width), round(bounds.size.height)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// The height the system adds above a titled window's client area (its title bar), in points, on macOS; 0 elsewhere,
+/// where the frame is known after the window opens ([`crate::window_place::DisplayMetrics`] on Windows).
+pub fn title_bar_height() -> f32 {
+    #[cfg(target_os = "macos")]
+    return super::macos_window::title_bar_height();
+    #[cfg(not(target_os = "macos"))]
+    0.0
+}
+
+/// Moves a window's frame, title bar included, so its top left corner is at `(x, y)` in the coordinates of
+/// `Window::bounds` ([`owner_rect`]), as GPUI's own `setFrameTopLeftPoint:` places a window it opens. Only macOS has
+/// this ([`OWNER_RECT_IN_POINTS`]), as GPUI there can't move a window it has opened. The move happens on the main
+/// thread's next turn, outside the current update (AppKit reports it to GPUI at once); a resize asked for after this
+/// runs after it. False, doing nothing, elsewhere and when the window has no native window yet.
+pub fn set_frame_origin_in_points(window: &Window, cx: &App, x: i32, y: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_window::set_frame_origin(window, cx, x, y);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, cx, x, y);
+        false
+    }
+}
+
 /// Places a window that opened centred ([`crate::window_place`]) again now that its content gave it its client size
 /// `size` (device pixels, `SizeToContent`), where the window manager places windows that ShareX centres on X11: as
 /// Avalonia's X11 backend does, its frame's top left corner goes where its client area alone is centred
@@ -437,6 +551,21 @@ pub fn place_unframed_fitted(window: &mut Window, startup: crate::window_place::
     {
         let _ = (window, startup, size);
         None
+    }
+}
+
+/// Makes a window cover the whole screen it is on, the menu bar included, as the Region capture overlay must (#1505): on
+/// macOS a borderless style, a level above the menu bar's and the screen's whole frame, applied right after the current
+/// update. GPUI opens a window without a title bar in the titled style, whose frame AppKit keeps below the menu bar,
+/// with rounded top corners. Returns false, doing nothing, elsewhere (the overlay covers its display as it opens) and
+/// when the window has no native window yet.
+pub fn cover_screen(window: &Window, cx: &App) -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos_window::cover_screen(window, cx);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, cx);
+        false
     }
 }
 

@@ -347,13 +347,12 @@ pub fn process_image_upload(image: image::RgbaImage, mut task: TaskSettings, cx:
 /// task's after capture jobs (`RunImageTask`), else the text with the custom text format. The bitmap is decoded off the
 /// UI thread; when it cannot be (`TryGetBitmap` returns null), the text goes instead.
 pub fn drag_drop_upload(upload: sharex_ui::drop_target::DropUpload, task: TaskSettings, cx: &mut App) {
-    use gpui::AppContext as _;
     use sharex_ui::drop_target::DropUpload;
     match upload {
         DropUpload::Files(files) => upload_files(files, task, cx),
         DropUpload::Text(text) => upload_text(text, task, true, cx),
         DropUpload::Image { bitmap, or_text } => {
-            let decoding = cx.background_spawn(async move { bitmap.decode() });
+            let decoding = sharex_ui::large_stack::spawn_opt("drop-upload-decode", move || bitmap.decode());
             cx.spawn(async move |cx| {
                 let image = decoding.await;
                 let _ = cx.update(|cx| match image {
@@ -417,13 +416,9 @@ pub fn upload_text_with_extension(text: String, task: TaskSettings, extension: &
     if text.is_empty() {
         return;
     }
-    let advanced = task.advanced();
     let state = AppState::get_mut(cx);
     let file_name = task_helpers::get_file_name(&mut state.config, &task, Some(extension), &TaskMetadata::default());
-    let target = advanced.text_task_save_as_file.then(|| {
-        let folder = task_helpers::get_screenshots_folder(&state.paths, &state.config, &task, &TaskMetadata::default());
-        task_helpers::handle_exists_file(folder.join(&file_name), task.image().file_exist_action)
-    });
+    let target = text_save_target(&state.paths, &state.config, &task, &file_name);
     let id = add_task(file_name, None, DataKind::Text, None, cx);
     match target {
         // "Ask what to do": the task is listed while the File exists window waits for the answer.
@@ -442,6 +437,34 @@ pub fn upload_text_with_extension(text: String, task: TaskSettings, extension: &
         }
         Some(ExistingFile::Use(path)) => save_text_and_upload(id, text, Some(path), task, cx),
         Some(ExistingFile::Cancel) | None => save_text_and_upload(id, text, None, task, cx),
+    }
+}
+
+/// The screenshots-folder target for `TextTaskSaveAsFile`, or `None` when disabled or in `-sandbox` mode.
+fn text_save_target(
+    paths: &sharex_core::AppPaths,
+    config: &sharex_core::settings::ApplicationConfig,
+    task: &TaskSettings,
+    file_name: &str,
+) -> Option<ExistingFile> {
+    if paths.sandbox || !task.advanced().text_task_save_as_file {
+        return None;
+    }
+    let folder = task_helpers::get_screenshots_folder(paths, config, task, &TaskMetadata::default());
+    Some(task_helpers::handle_exists_file(folder.join(file_name), task.image().file_exist_action))
+}
+
+/// Destination folder for URL downloads (`DownloadFile` / `DownloadAndUploadFile`): uses a temporary sandbox directory
+/// in `-sandbox` mode so nothing is written into the user's personal folder.
+fn download_target_folder(
+    paths: &sharex_core::AppPaths,
+    config: &sharex_core::settings::ApplicationConfig,
+    task: &TaskSettings,
+) -> PathBuf {
+    if paths.sandbox {
+        crate::state::sandbox_temp_folder()
+    } else {
+        task_helpers::get_screenshots_folder(paths, config, task, &TaskMetadata::default())
     }
 }
 
@@ -553,12 +576,12 @@ fn download_url(url: String, upload: bool, task: TaskSettings, cx: &mut App) {
             None
         } else {
             let head_url = url.clone();
-            cx.background_executor().spawn(async move { sharex_uploaders::http::file_name_from_server(&head_job, &head_url) }).await
+            sharex_ui::large_stack::spawn_opt("upload-head-filename", move || sharex_uploaders::http::file_name_from_server(&head_job, &head_url)).await
         };
         let file_name = downloaded_file_name(server_name, file_name);
         let requested = cx.update(|cx| {
             let state = AppState::get(cx);
-            task_helpers::get_screenshots_folder(&state.paths, &state.config, &task, &TaskMetadata::default()).join(&file_name)
+            download_target_folder(&state.paths, &state.config, &task).join(&file_name)
         });
         // "Ask what to do" waits for the File exists window here, with the row still "Starting".
         let path = crate::file_exist_window::handle_exists_file(requested, task.image().file_exist_action, cx).await;
@@ -636,20 +659,18 @@ pub fn upload_data_url_or_download_image(url: String, task: TaskSettings, cx: &m
             ..Default::default()
         };
         cx.spawn(async move |cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move {
-                    let nonce = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    let temp_path = std::env::temp_dir().join(format!("sharex-ext-{}-{nonce}.tmp", std::process::id()));
-                    let res = sharex_uploaders::http::download_file(&job, &download_url, &temp_path)
-                        .and_then(|()| sharex_imaging::load_image(&temp_path));
-                    let _ = std::fs::remove_file(&temp_path);
-                    res.ok()
-                })
-                .await;
+            let loaded = sharex_ui::large_stack::spawn_opt("upload-url-image", move || {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let temp_path = std::env::temp_dir().join(format!("sharex-ext-{}-{nonce}.tmp", std::process::id()));
+                let res = sharex_uploaders::http::download_file(&job, &download_url, &temp_path)
+                    .and_then(|()| sharex_imaging::load_image(&temp_path));
+                let _ = std::fs::remove_file(&temp_path);
+                res.ok()
+            })
+            .await;
             cx.update(|cx| match loaded {
                 Some(image) => crate::tasks::run_capture_task(image, TaskMetadata::default(), task, cx),
                 None => download_and_upload_url(url, task, cx),
@@ -934,5 +955,30 @@ mod tests {
         assert_eq!(direct.len(), 2);
         assert_eq!((direct[0].files.len(), direct[0].task.file_destination.as_str()), (15, "Two"));
         assert_eq!((direct[1].files.len(), direct[1].task.file_destination.as_str()), (18, "Three"));
+    }
+
+    #[test]
+    fn sandbox_mode_skips_text_file_save_and_keeps_downloads_out_of_personal_folder() {
+        let personal = std::env::temp_dir().join(format!("sharex-upload-jobs-sandbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&personal);
+        let config = sharex_core::settings::ApplicationConfig::default();
+        let task = TaskSettings {
+            advanced_settings: Some(sharex_core::settings::TaskSettingsAdvanced {
+                text_task_save_as_file: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let sandbox_paths = sharex_core::AppPaths { personal_folder: personal.clone(), portable: false, sandbox: true };
+        assert_eq!(text_save_target(&sandbox_paths, &config, &task, "note.txt"), None);
+        let dl_sandbox = download_target_folder(&sandbox_paths, &config, &task);
+        assert!(!dl_sandbox.starts_with(&personal), "sandbox download folder {} must not be inside {}", dl_sandbox.display(), personal.display());
+
+        let normal_paths = sharex_core::AppPaths { sandbox: false, ..sandbox_paths };
+        assert!(matches!(text_save_target(&normal_paths, &config, &task, "note.txt"), Some(ExistingFile::Use(p)) if p.starts_with(personal.join("Screenshots"))));
+        let dl_normal = download_target_folder(&normal_paths, &config, &task);
+        assert!(dl_normal.starts_with(personal.join("Screenshots")));
+        assert!(!personal.exists(), "sandbox checks must not create personal_folder");
     }
 }

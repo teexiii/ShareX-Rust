@@ -8,6 +8,15 @@ pub(crate) mod macos;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
+/// Whether [`crate::TaskbarHidden`] can hide the taskbar while capturing a window (`AutoHideTaskbar`, Windows).
+pub const CAN_HIDE_TASKBAR: bool = cfg!(target_os = "windows");
+
+/// Whether [`crate::set_desktop_icons_visible`] can hide the desktop icons during a capture (`DesktopIconManager`, Windows).
+pub const CAN_HIDE_DESKTOP_ICONS: bool = cfg!(target_os = "windows");
+
+/// Whether [`crate::correct_hdr`] can read HDR display frames and tone-map a capture (`HDRScreenshotColorCorrection`, Windows).
+pub const CAN_CORRECT_HDR: bool = cfg!(target_os = "windows");
+
 /// Running a desktop's settings tools, for the wallpaper lookups.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) mod process;
@@ -19,6 +28,28 @@ pub(crate) mod linux_wallpaper;
 #[cfg(any(target_os = "macos", test))]
 #[path = "macos/wallpaper.rs"]
 pub(crate) mod macos_wallpaper;
+/// Which of macOS's windows are app windows; its row filter is also built for the tests on every system.
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos/windows.rs"]
+pub(crate) mod macos_windows;
+
+/// The monitor pixels without the pointer (macOS, #1510); the module's pure parts are also built for the tests on
+/// every system.
+#[cfg(any(target_os = "macos", test))]
+#[path = "macos/capture.rs"]
+pub(crate) mod macos_capture;
+
+/// The ids of the app windows on screen (macOS layers from the normal one to below the Dock, #1509); `None` where every window xcap lists is one, or when
+/// the list can't be read.
+#[cfg(target_os = "macos")]
+pub(crate) fn app_window_ids() -> Option<std::collections::HashSet<u32>> {
+    macos_windows::on_screen_app_window_ids()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn app_window_ids() -> Option<std::collections::HashSet<u32>> {
+    None
+}
 
 /// The desktop wallpaper's file and layout (`IDesktopWallpaperService.TryGetDesktopWallpaper`). Windows lays it out
 /// as Fill, as ShareX does there.
@@ -38,8 +69,8 @@ pub(crate) fn monitor_display_names() -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// The pointer in desktop pixels: `GetCursorPos` on Windows, `QueryPointer` on an X11 session. `None` on Wayland, which
-/// has no global pointer, and on macOS (not done yet).
+/// The pointer in desktop pixels: `GetCursorPos` on Windows, `QueryPointer` on an X11 session, a Quartz event's location
+/// on macOS. `None` on Wayland, which has no global pointer.
 #[cfg(target_os = "windows")]
 pub(crate) fn cursor_position() -> Option<(i32, i32)> {
     windows::cursor_position()
@@ -50,7 +81,12 @@ pub(crate) fn cursor_position() -> Option<(i32, i32)> {
     linux::x11::pointer::cursor_position()
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor_position() -> Option<(i32, i32)> {
+    macos::pointer::cursor_position()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 pub(crate) fn cursor_position() -> Option<(i32, i32)> {
     None
 }
@@ -109,6 +145,33 @@ pub(crate) fn direct_capture(_monitors: &[crate::MonitorInfo]) -> Option<crate::
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::direct_capture;
+
+/// [`linux::direct_capture_required`]; the other systems always have xcap's list to capture with.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn direct_capture_required(_monitors: &[crate::MonitorInfo]) -> anyhow::Result<crate::DirectCapture> {
+    anyhow::bail!("this system captures through xcap only")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::direct_capture_required;
+
+/// [`linux::wayland_display`]; only Linux has a Wayland session.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wayland_display() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::wayland_display;
+
+/// [`linux::wayland_monitors`]; only Linux lists monitors from Wayland outputs.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn wayland_monitors() -> anyhow::Result<Vec<crate::MonitorInfo>> {
+    anyhow::bail!("this system lists monitors through xcap only")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::wayland_monitors;
 
 /// [`linux::spawn_window_list`]; the other systems list windows through [`crate::windows`] only.
 #[cfg(not(target_os = "linux"))]
@@ -184,7 +247,7 @@ pub(crate) fn window_rects(_: &mut [&mut crate::PixelRect]) {}
 #[cfg(target_os = "linux")]
 pub(crate) use linux::window_rects;
 
-/// [`windows::grab_monitors`]; elsewhere xcap grabs one monitor after another.
+/// [`windows::grab_monitors`]; elsewhere xcap grabs one monitor after another, on macOS without the pointer's window.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn grab_monitors(list: &[xcap::Monitor], infos: &[crate::MonitorInfo]) -> anyhow::Result<Vec<image::RgbaImage>> {
     crate::grab_monitors_in_turn(list, infos)

@@ -41,11 +41,13 @@ pub(crate) fn init(cx: &mut App) {
         return;
     }
     cx.set_global(Boxes::default());
-    let [undo, redo, shift_redo] = if secondary(cx) == "cmd" { ["cmd-z", "cmd-y", "cmd-shift-z"] } else { ["ctrl-z", "ctrl-y", "ctrl-shift-z"] };
+    // The first binding of each is the key the macOS Edit menu shows and AppKit gives it (#1521): Redo's is
+    // Cmd+Shift+Z there, as in every Mac app; Ctrl+Y elsewhere, as in the reference.
+    let [undo, first_redo, other_redo] = if secondary(cx) == "cmd" { ["cmd-z", "cmd-shift-z", "cmd-y"] } else { ["ctrl-z", "ctrl-y", "ctrl-shift-z"] };
     cx.bind_keys([
         KeyBinding::new(undo, Undo, Some(INPUT_CONTEXT)),
-        KeyBinding::new(redo, Redo, Some(INPUT_CONTEXT)),
-        KeyBinding::new(shift_redo, Redo, Some(INPUT_CONTEXT)),
+        KeyBinding::new(first_redo, Redo, Some(INPUT_CONTEXT)),
+        KeyBinding::new(other_redo, Redo, Some(INPUT_CONTEXT)),
     ]);
     cx.on_action(|_: &Undo, cx| step(false, cx));
     cx.on_action(|_: &Redo, cx| step(true, cx));
@@ -111,6 +113,8 @@ struct Boxes {
     entries: HashMap<EntityId, Entry>,
     /// The box that had the focus when the last keystroke came, which an undo key acts on.
     target: Option<EntityId>,
+    /// Whether a keystroke is being dispatched: an undo step without one is the Edit menu's.
+    in_keystroke: bool,
     /// Number boxes marked before they were registered.
     marked: HashSet<EntityId>,
 }
@@ -401,6 +405,14 @@ fn intercept(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
     let Some(boxes) = entries(cx) else { return };
     boxes.target = None;
+    boxes.in_keystroke = true;
+    // Run once the keystroke's dispatch has ended.
+    cx.defer(|cx| {
+        if let Some(boxes) = entries(cx) {
+            boxes.in_keystroke = false;
+        }
+    });
+    let Some(boxes) = entries(cx) else { return };
     let Some((id, state)) = boxes.entries.iter().find(|(_, e)| e.window == handle && e.focus.is_focused(window)).map(|(id, e)| (*id, e.state.clone())) else { return };
     boxes.target = Some(id);
     let Some(BoxNow { now, editable, multi_line, composing: false }) = state.read(cx) else { return };
@@ -439,10 +451,38 @@ fn intercept(event: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// The registered box that has the focus in `window`.
+fn focused_box(window: &Window, cx: &App) -> Option<(EntityId, BoxRef)> {
+    let handle = window.window_handle();
+    cx.try_global::<Boxes>()?.entries.iter().find(|(_, e)| e.window == handle && e.focus.is_focused(window)).map(|(id, e)| (*id, e.state.clone()))
+}
+
 /// Ctrl+Z (`redo` false) or Ctrl+Y in the box the keystroke went to. A box that can't be edited leaves the key to the
 /// kit and the window, as before.
 fn step(redo: bool, cx: &mut App) {
-    let Some((id, entry_window, state)) = cx.try_global::<Boxes>().and_then(|b| b.target.and_then(|id| b.entries.get(&id).map(|e| (id, e.window, e.state.clone())))) else {
+    // The Edit menu's item, with a save or open panel as the key window: the panel's text field undoes (#1521).
+    if crate::sys::native::undo_in_system_panel(redo) {
+        return;
+    }
+    let has_menu_bar = crate::sys::native::HAS_APP_MENU_BAR;
+    let active = cx.active_window();
+    // The Edit menu's item comes without a keystroke: it goes to the box that has the focus in the key window when it
+    // runs, whichever box last got a key, and the read-only check is that box's too.
+    if has_menu_bar && !cx.try_global::<Boxes>().is_some_and(|b| b.in_keystroke) {
+        if let Some(window) = active {
+            cx.defer(move |cx| step_in(window, redo, cx));
+        }
+        return;
+    }
+    // The box the keystroke went to. With a menu bar, a key the system gives the menu may come while another window
+    // is the key window: the step needs the box in the key window. Elsewhere the window may not be reported active
+    // (posted input, an X11 window manager without FocusIn), so the box's own window is enough.
+    let Some((entry_window, state)) = cx
+        .try_global::<Boxes>()
+        .and_then(|b| b.target.and_then(|id| b.entries.get(&id)))
+        .filter(|e| !has_menu_bar || Some(e.window) == active)
+        .map(|e| (e.window, e.state.clone()))
+    else {
         cx.propagate();
         return;
     };
@@ -451,15 +491,19 @@ fn step(redo: bool, cx: &mut App) {
         return;
     }
     // The window is being dispatched to, so it can't be updated until the dispatch ends.
-    cx.defer(move |cx| {
-        let _ = entry_window.update(cx, |_, window, cx| {
-            let Some(BoxNow { now, .. }) = state.read(cx) else { return };
-            catch_up(id, now.clone(), cx);
-            let Some(entry) = entries(cx).and_then(|b| b.entries.get_mut(&id)) else { return };
-            let to = if redo { entry.stack.redo() } else { entry.stack.undo(&now) };
-            let Some(to) = to else { return };
-            entry.expect = Some(to.text.clone());
-            state.show(to, window, cx);
-        });
+    cx.defer(move |cx| step_in(entry_window, redo, cx));
+}
+
+/// The undo step in the box that has the focus in `window`, when it can be edited.
+fn step_in(window: AnyWindowHandle, redo: bool, cx: &mut App) {
+    let _ = window.update(cx, |_, window, cx| {
+        let Some((id, state)) = focused_box(window, cx) else { return };
+        let Some(BoxNow { now, editable: true, composing: false, .. }) = state.read(cx) else { return };
+        catch_up(id, now.clone(), cx);
+        let Some(entry) = entries(cx).and_then(|b| b.entries.get_mut(&id)) else { return };
+        let to = if redo { entry.stack.redo() } else { entry.stack.undo(&now) };
+        let Some(to) = to else { return };
+        entry.expect = Some(to.text.clone());
+        state.show(to, window, cx);
     });
 }

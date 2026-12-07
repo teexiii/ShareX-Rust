@@ -44,12 +44,26 @@ mod macos_dialogs;
 mod macos_drag;
 #[cfg(target_os = "macos")]
 mod macos_keypad;
+#[cfg(target_os = "macos")]
+mod macos_window;
 mod dialog_types;
 // Used by GPUI's text system wrappers on Windows (`windows.rs`, the reordering) and Linux (`linux_platform.rs`, the
 // left-to-right marks), each its own part; tested on every platform.
 #[allow(dead_code)]
 mod bidi_layout;
 pub mod native;
+
+/// Whether Cmd counts as Ctrl for ShareX's `Keys.Control` checks (D162): on macOS, where Cmd is the shortcut key and
+/// Control with a click is the right click.
+pub(crate) const CMD_IS_CTRL: bool = cfg!(target_os = "macos");
+
+/// Whether GPUI reports a window's frame, title bar included, where it opens a window at its content size: on macOS
+/// (`bounds()` is the `NSWindow` frame, `initWithContentRect:` takes the content). Elsewhere the two agree.
+pub(crate) const BOUNDS_INCLUDE_TITLE_BAR: bool = cfg!(target_os = "macos");
+
+/// Whether Backspace counts as Delete where a list deletes its items on `Keys.Delete` (D163): on macOS the key marked
+/// delete sends Backspace, and a Mac keyboard has Forward Delete only with fn.
+pub(crate) const BACKSPACE_IS_DELETE: bool = cfg!(target_os = "macos");
 
 /// The numeric keypad's +, -, * or / (Avalonia's `Key.Add`, `Key.Subtract`, `Key.Multiply`, `Key.Divide`) as GPUI names
 /// them on X11 and Wayland ("add", "subtract", "multiply", "divide": the keysym's name without `KP_`), from a key event's

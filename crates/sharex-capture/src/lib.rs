@@ -15,6 +15,8 @@ pub mod scrolling;
 pub mod transparent;
 mod sys;
 
+pub use sys::{CAN_CORRECT_HDR, CAN_HIDE_DESKTOP_ICONS, CAN_HIDE_TASKBAR};
+
 /// A rectangle in capture pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PixelRect {
@@ -74,6 +76,24 @@ pub struct MonitorInfo {
     /// The system's id of the monitor (xcap's `Monitor::id`; on macOS the `CGDirectDisplayID`, which GPUI's display
     /// ids are too), 0 when unknown.
     pub id: u32,
+}
+
+impl MonitorInfo {
+    /// Desktop pixels per window point on this monitor: `scale_factor` when `floor(bounds.width / scale_factor)`
+    /// matches `floor(logical.2)` (xcap rounds logical width down at fractional scales on X11), else
+    /// `bounds.width / logical.2` (for mixed-scale Wayland and macOS), or `scale_factor.max(0.1)` when `logical.2` is
+    /// not a positive finite number.
+    pub fn pixels_per_point(&self) -> f32 {
+        let scale = if self.scale_factor.is_finite() { self.scale_factor.max(0.1) } else { 0.1 };
+        if !(self.logical.2.is_finite() && self.logical.2 > 0.0) {
+            return scale;
+        }
+        if (self.bounds.width as f32 / scale).floor() == self.logical.2.floor() {
+            scale
+        } else {
+            self.bounds.width as f32 / self.logical.2
+        }
+    }
 }
 
 /// A visible top-level window.
@@ -221,7 +241,58 @@ pub fn monitors() -> Result<Vec<MonitorInfo>> {
     if let Some(monitors) = sys::fallback_monitors() {
         return monitors;
     }
-    monitor_infos(&xcap_monitors()?)
+    Ok(list_monitors()?.infos)
+}
+
+/// Where the monitors are listed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorSource {
+    /// xcap's list, as everywhere xcap can list them (X11, Wayland with Xwayland, Windows, macOS).
+    Xcap,
+    /// The compositor's outputs: xcap's Linux `Monitor::all` asks XCB and RandR even on Wayland, so with no X server it
+    /// fails and the session is still a working Wayland one (#1423).
+    WaylandOutputs,
+    /// Nothing else to ask: xcap's own error is the answer.
+    XcapError,
+}
+
+/// Which list to use, given whether xcap could list the monitors and whether a Wayland compositor can be reached.
+fn monitor_source(xcap_listed: bool, wayland_display: bool) -> MonitorSource {
+    match (xcap_listed, wayland_display) {
+        (true, _) => MonitorSource::Xcap,
+        (false, true) => MonitorSource::WaylandOutputs,
+        (false, false) => MonitorSource::XcapError,
+    }
+}
+
+/// The monitors a capture works on, and xcap's own list of them when xcap could make one: it grabs the pixels when the
+/// compositor can't be asked for them directly. Without it (`xcap` is `None`) only a direct grab can capture.
+struct Listed {
+    xcap: Option<Vec<xcap::Monitor>>,
+    infos: Vec<MonitorInfo>,
+}
+
+fn list_monitors() -> Result<Listed> {
+    let xcap = xcap_monitors();
+    match monitor_source(xcap.is_ok(), sys::wayland_display()) {
+        MonitorSource::Xcap => {
+            let list = xcap?;
+            let infos = monitor_infos(&list)?;
+            Ok(Listed { xcap: Some(list), infos })
+        }
+        MonitorSource::WaylandOutputs => {
+            let why = xcap.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            log::debug!("xcap can't list the monitors ({why}); using the Wayland outputs");
+            let mut infos = sys::wayland_monitors().with_context(|| format!("listing monitors: xcap failed ({why}), and so did the Wayland outputs"))?;
+            // The same geometry rules as xcap's list.
+            sys::correct_monitors(&mut infos);
+            if std::env::consts::OS == "linux" {
+                close_monitor_gaps(&mut infos);
+            }
+            Ok(Listed { xcap: None, infos })
+        }
+        MonitorSource::XcapError => Err(xcap.err().unwrap_or_else(|| anyhow::anyhow!("listing monitors"))),
+    }
 }
 
 /// xcap's monitors, or an error where xcap's Wayland backend would panic instead of listing them (a compositor
@@ -264,6 +335,12 @@ fn grab_monitors_in_turn(list: &[xcap::Monitor], infos: &[MonitorInfo]) -> Resul
 }
 
 fn grab_monitor(monitor: &xcap::Monitor, info: &MonitorInfo) -> Result<RgbaImage> {
+    // macOS: xcap's capture draws the pointer's window too (#1510); our own leaves it out.
+    #[cfg(target_os = "macos")]
+    match monitor.id().ok().and_then(sys::macos_capture::display_image) {
+        Some(image) => return Ok(image),
+        None => log::debug!("capture of {} without the pointer failed; using xcap's capture, which has it", info.name),
+    }
     monitor.capture_image().with_context(|| format!("capturing {}", info.name))
 }
 
@@ -293,18 +370,30 @@ fn all_windows() -> Vec<WindowInfo> {
     sys::compositor_all_windows().unwrap_or_else(xcap_windows)
 }
 
+/// The largest monitor scale, 1 when the monitors can't be listed: on macOS, desktop pixels are global points times
+/// this (the monitors, the window list and the pointer).
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn max_monitor_scale() -> f32 {
+    xcap_monitors().ok().map(|l| l.iter().filter_map(|m| m.scale_factor().ok()).fold(1.0f32, f32::max)).unwrap_or(1.0)
+}
+
 #[cfg(not(target_os = "windows"))]
 fn xcap_windows() -> Vec<WindowInfo> {
     let max_scale = if cfg!(target_os = "macos") {
-        xcap_monitors().ok().map(|l| l.iter().filter_map(|m| m.scale_factor().ok()).fold(1.0f32, f32::max)).unwrap_or(1.0)
+        max_monitor_scale()
     } else {
         1.0
     };
     let Ok(list) = xcap::Window::all() else { return Vec::new() };
     let own_pid = std::process::id();
+    // macOS lists the menu bar, the Dock, Notification Centre and the pointer's window too: only app windows count.
+    let app_windows = sys::app_window_ids();
     let mut windows: Vec<WindowInfo> = list.into_iter()
         .filter_map(|w| {
             if w.is_minimized().unwrap_or(true) || w.pid().ok() == Some(own_pid) {
+                return None;
+            }
+            if app_windows.as_ref().is_some_and(|ids| w.id().is_ok_and(|id| !ids.contains(&id))) {
                 return None;
             }
             let (x, y, wd, ht) = (w.x().ok()?, w.y().ok()?, w.width().ok()?, w.height().ok()?);
@@ -336,18 +425,25 @@ pub fn capture_all() -> Result<Screenshot> {
     // Hyprland lists its own windows (xcap sees none of the native Wayland ones); elsewhere they are listed first.
     let compositor_windows = sys::spawn_window_list();
     let early = compositor_windows.is_none().then(windows);
-    let list = xcap_monitors()?;
-    let mut infos = monitor_infos(&list)?;
+    let Listed { xcap: list, mut infos } = list_monitors()?;
     profile::mark("capture: windows and monitors listed");
-    let (shots, pointer) = match sys::direct_capture(&infos) {
-        Some(direct) => {
-            profile::mark("capture: monitors grabbed (direct)");
-            (direct.images, direct.pointer)
-        }
+    let (shots, pointer) = match list {
+        Some(list) => match sys::direct_capture(&infos) {
+            Some(direct) => {
+                profile::mark("capture: monitors grabbed (direct)");
+                (direct.images, direct.pointer)
+            }
+            None => {
+                let shots = sys::grab_monitors(&list, &infos)?;
+                profile::mark("capture: monitors grabbed (xcap)");
+                (shots, None)
+            }
+        },
+        // No xcap list (no X server, #1423): the compositor is the only source, or the capture fails saying why.
         None => {
-            let shots = sys::grab_monitors(&list, &infos)?;
-            profile::mark("capture: monitors grabbed (xcap)");
-            (shots, None)
+            let direct = sys::direct_capture_required(&infos)?;
+            profile::mark("capture: monitors grabbed (direct, no xcap)");
+            (direct.images, direct.pointer)
         }
     };
     for (info, shot) in infos.iter_mut().zip(&shots) {
@@ -469,6 +565,20 @@ pub fn capture_rect(rect: PixelRect) -> Result<RgbaImage> {
 mod tests {
     use super::*;
 
+    /// #1423: xcap's Linux monitor list goes through XCB, so with no X server it fails on a Wayland session that
+    /// works. Where xcap lists, nothing changes; where it can't and a compositor can be reached, the outputs are the
+    /// list; with neither, xcap's own error is the answer.
+    #[test]
+    fn the_monitor_list_comes_from_xcap_unless_it_fails_on_wayland() {
+        assert_eq!(monitor_source(true, false), MonitorSource::Xcap);
+        // Wayland with Xwayland: xcap lists, so the output is the same as before.
+        assert_eq!(monitor_source(true, true), MonitorSource::Xcap);
+        // Wayland without Xwayland.
+        assert_eq!(monitor_source(false, true), MonitorSource::WaylandOutputs);
+        // X11 (or any other system) where xcap fails: the xcap error stands.
+        assert_eq!(monitor_source(false, false), MonitorSource::XcapError);
+    }
+
     fn noise(width: u32, height: u32, seed: u32) -> RgbaImage {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         RgbaImage::from_fn(width, height, |_, _| {
@@ -585,6 +695,42 @@ mod tests {
         close_monitor_gaps(&mut apart);
         assert_eq!(apart[1].bounds.x, 2570);
     }
+
+    #[test]
+    fn monitor_pixels_per_point_handles_x11_rounding_and_mixed_scale() {
+        let m = |width: u32, logical_width: f32, scale_factor: f32| MonitorInfo {
+            id: 0,
+            name: String::new(),
+            primary: false,
+            bounds: PixelRect { x: 0, y: 0, width, height: 100 },
+            scale_factor,
+            logical: (0.0, 0.0, logical_width, 100.0),
+        };
+        // X11 at fractional scales where xcap rounds logical width down.
+        assert_eq!(m(2560, 1706.0, 1.5).pixels_per_point(), 1.5);
+        assert_eq!(m(1366, 1092.0, 1.25).pixels_per_point(), 1.25);
+        // Exact integer/fractional match and macOS Retina.
+        assert_eq!(m(3000, 2000.0, 1.5).pixels_per_point(), 1.5);
+        assert_eq!(m(2880, 1920.0, 1.5).pixels_per_point(), 1.5);
+        // macOS 1x display captured next to a 2x Retina display.
+        assert_eq!(m(3840, 1920.0, 1.0).pixels_per_point(), 2.0);
+        // Mixed-scale Wayland: output at 1.0 scaled to a 2.0 desktop grid.
+        assert_eq!(m(1920, 960.0, 1.0).pixels_per_point(), 2.0);
+        // Non-positive or non-finite logical width and non-finite scale fall back safely.
+        assert_eq!(m(1920, 0.0, 1.5).pixels_per_point(), 1.5);
+        assert_eq!(m(1920, 0.0, 0.0).pixels_per_point(), 0.1);
+        assert_eq!(m(1920, f32::NAN, 1.5).pixels_per_point(), 1.5);
+        assert_eq!(m(1920, f32::INFINITY, 1.5).pixels_per_point(), 1.5);
+        assert_eq!(m(1920, 0.0, f32::INFINITY).pixels_per_point(), 0.1);
+    }
+
+    #[test]
+    fn windows_only_capture_capability_constants_match_target_platform() {
+        let windows = std::env::consts::OS == "windows";
+        assert_eq!(CAN_HIDE_TASKBAR, windows);
+        assert_eq!(CAN_HIDE_DESKTOP_ICONS, windows);
+        assert_eq!(CAN_CORRECT_HDR, windows);
+    }
 }
 
 /// The active (foreground) window and its client area, for `ActiveWindow` captures.
@@ -602,7 +748,14 @@ pub fn active_window() -> Option<(WindowInfo, PixelRect)> {
                 (w, bounds)
             });
         }
-        let w = xcap::Window::all().ok()?.into_iter().find(|w| w.is_focused().unwrap_or(false))?;
+        // On macOS only an app's window can be the active one: the Dock and the menu bar belong to the active app
+        // when it is the Dock, and are not windows to capture (#1500).
+        let app_windows = sys::app_window_ids();
+        let w = xcap::Window::all()
+            .ok()?
+            .into_iter()
+            .filter(|w| app_windows.as_ref().is_none_or(|ids| w.id().is_ok_and(|id| ids.contains(&id))))
+            .find(|w| w.is_focused().unwrap_or(false))?;
         let mut bounds = PixelRect { x: w.x().ok()?, y: w.y().ok()?, width: w.width().ok()?, height: w.height().ok()? };
         sys::window_rects(&mut [&mut bounds]);
         Some((WindowInfo { title: w.title().unwrap_or_default(), app_name: w.app_name().unwrap_or_default(), pid: w.pid().unwrap_or(0), bounds, handle: w.id().map(u64::from).unwrap_or(0) }, bounds))
@@ -705,8 +858,8 @@ pub fn toggle_foreground_topmost() -> bool {
     }
 }
 
-/// The pointer position in desktop pixels, where the platform allows reading it: Windows and X11 sessions. `None` on
-/// Wayland, which has no global pointer (a layer-shell overlay learns it as the pointer enters), and on macOS.
+/// The pointer position in desktop pixels, where the platform allows reading it: Windows, X11 sessions and macOS. `None`
+/// on Wayland, which has no global pointer (a layer-shell overlay learns it as the pointer enters).
 pub fn cursor_position() -> Option<(i32, i32)> {
     sys::cursor_position()
 }

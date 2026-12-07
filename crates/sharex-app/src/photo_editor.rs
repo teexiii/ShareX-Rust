@@ -47,6 +47,26 @@ pub(crate) fn target_screen(cx: &mut App) -> Option<sharex_ui::window_place::Tar
     })
 }
 
+/// After an editor window opens: on macOS ShareX becomes the active app (`Window.Activate`), so the editor takes the
+/// keyboard when it was opened from another process (`sharex -PhotoEditor`, #1523) or a hotkey over another app; a
+/// window macOS orders in doesn't activate its app. The other systems activate the new window themselves.
+pub(crate) fn bring_app_forward(cx: &mut App) {
+    crate::sys::bring_app_forward(cx);
+}
+
+/// Runs `open`, which opens an editor for a task, then brings the windows it opened to the front and ShareX forward
+/// ([`bring_app_forward`]). A capture started from the main window shows that window again as it ends, and GPUI
+/// activates a window once the current update has returned, after the editor has opened: without this the main window
+/// came back over the editor (#1543). Activating the editor's window too queues it after the main window's.
+pub(crate) fn open_in_front(cx: &mut App, open: impl FnOnce(&mut App)) {
+    let before: Vec<gpui::WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+    open(cx);
+    for window in cx.windows().into_iter().filter(|w| !before.contains(&w.window_id())) {
+        let _ = window.update(cx, |_, window, _| window.activate_window());
+    }
+    bring_app_forward(cx);
+}
+
 /// Runs `open` with [`target_screen`] once the current update returns: the Tools menu, the task list, the thumbnails
 /// and their shortcuts run inside the main window's update, where its screen can't be read.
 pub(crate) fn on_target_screen(cx: &mut App, open: impl FnOnce(Option<sharex_ui::window_place::TargetScreen>, &mut App) + 'static) {
@@ -65,6 +85,7 @@ pub fn open(files: Vec<PathBuf>, image: Option<image::RgbaImage>, task: Option<T
         let task = task.unwrap_or_else(|| AppState::get(cx).default_task_settings());
         let services = services(&task, cx);
         sharex_photo_editor_ui::show(services, files, image.map(|i| (i, Some("Screenshot".to_string()))), cx);
+        bring_app_forward(cx);
     });
 }
 
@@ -74,6 +95,6 @@ pub fn open_task(image: image::RgbaImage, task: &TaskSettings, done: impl FnOnce
     let task = task.clone();
     cx.defer(move |cx| {
         let services = services(&task, cx);
-        sharex_photo_editor_ui::show_task(services, image, Some("Screenshot".to_string()), Box::new(done), cx);
+        open_in_front(cx, |cx| sharex_photo_editor_ui::show_task(services, image, Some("Screenshot".to_string()), Box::new(done), cx));
     });
 }

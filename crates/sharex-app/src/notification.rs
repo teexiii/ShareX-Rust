@@ -679,7 +679,7 @@ pub fn show(config: NotificationConfig, cx: &mut App) {
     // The preview is loaded and scaled off the UI thread; a newer notification shown meanwhile wins. The scale for the
     // preview's resolution is the target monitor's now; the window's place is decided when it opens.
     let scale = placement(&config, cx).scale;
-    let work = cx.background_executor().spawn(async move {
+    let work = sharex_ui::large_stack::spawn("notification-preview", move || {
         let mut config = config;
         // A file's preview comes from the file when there is no image in memory.
         if config.image.is_none()
@@ -701,7 +701,13 @@ pub fn show(config: NotificationConfig, cx: &mut App) {
         (config, preview)
     });
     cx.spawn(async move |cx| {
-        let (config, preview) = work.await;
+        let (config, preview) = match work.await {
+            Ok(ready) => ready,
+            Err(e) => {
+                log::error!("{e}");
+                return;
+            }
+        };
         cx.update(|cx| {
             if cx.default_global::<NotificationGlobal>().generation != generation {
                 return;
@@ -1380,10 +1386,37 @@ struct Placement {
     area: Bounds<Pixels>,
     display: Option<gpui::DisplayId>,
     scale: f32,
+    /// Desktop pixels per GPUI point on the monitor ([`desktop_scale`]); `None` when no monitor was found.
+    desktop_scale: Option<f32>,
+}
+
+/// Desktop pixels per GPUI point on the monitor `m`: its scale factor on Windows and Linux, but on macOS the largest
+/// monitor scale, as desktop pixels there are global points times that ([`sharex_capture::cursor_position`]). Turning a
+/// pointer position into points with the monitor's own scale puts it wrong on a Mac with mixed display scales.
+pub(crate) fn desktop_scale(m: &sharex_capture::MonitorInfo) -> f32 {
+    grid_scale(std::env::consts::OS, m.bounds.width, m.logical.2, m.scale_factor)
+}
+
+/// The pixel/point ratio only on macOS: on X11 `logical` is xcap's width rounded down to whole points (2560 / 1.5 gives
+/// 1706), so the ratio there is a little off the scale GPUI uses.
+fn grid_scale(os: &str, pixel_width: u32, logical_width: f32, scale_factor: f32) -> f32 {
+    if os == "macos" && logical_width > 0.0 && pixel_width > 0 {
+        pixel_width as f32 / logical_width
+    } else {
+        scale_factor.max(0.1)
+    }
+}
+
+/// The area a toast goes in on the monitor at `logical` (GPUI's units): its `work` area where the desktop has a panel
+/// on it, else the visible bounds of its GPUI display, else the monitor's own rect. On X11 (`x_screens`) GPUI's visible
+/// bounds are the whole X screen, so with several monitors and no panel the monitor's own rect is taken instead, or the
+/// toast would go to the last monitor's corner (#1490).
+fn toast_area(work: Option<Bounds<Pixels>>, logical: (f32, f32, f32, f32), display_visible: Option<Bounds<Pixels>>, x_screens: bool) -> Bounds<Pixels> {
+    work.unwrap_or_else(|| sharex_region::overlay::overlay_bounds(logical, display_visible, x_screens))
 }
 
 fn placement(config: &NotificationConfig, cx: &App) -> Placement {
-    let monitors = sharex_capture::monitors().unwrap_or_default();
+    let monitors = sharex_region::overlay::gpui_monitors().unwrap_or_default();
     // `ActiveMonitor` is the one under the pointer (Windows and X11; none on Wayland).
     let cursor = sharex_capture::cursor_position().or_else(sharex_ui::native::pointer_position);
     let choices: Vec<MonitorChoice> = monitors
@@ -1394,22 +1427,19 @@ fn placement(config: &NotificationConfig, cx: &App) -> Placement {
     if let Some(index) = target_monitor(&choices, config.monitor, &config.monitor_device_name)
         && let Some(monitor) = monitors.get(index)
     {
-        let (x, y, w, h) = monitor.logical;
         let logicals: Vec<_> = monitors.iter().map(|m| m.logical).collect();
         let bounds: Vec<_> = displays.iter().map(|d| d.bounds()).collect();
         let ids: Vec<u64> = displays.iter().map(|d| u64::from(d.id())).collect();
         let display = display_by_id(monitor.id, &ids, crate::sys::DISPLAY_IDS_ARE_CAPTURE_IDS)
             .or_else(|| match_display_tolerant(index, &logicals, &bounds))
             .map(|i| &displays[i]);
-        // On X11 GPUI's visible bounds are the whole screen: the work area keeps the toast off the panels.
-        let area = crate::platform::logical_work_area(monitor)
-            .or_else(|| display.map(|d| d.visible_bounds()))
-            .unwrap_or_else(|| Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
-        return Placement { area, display: display.map(|d| d.id()), scale: monitor.scale_factor.max(0.1) };
+        let x_screens = sharex_region::overlay::displays_are_x_screens(std::env::consts::OS, session_is_wayland(std::env::var("WAYLAND_DISPLAY").ok().as_deref()));
+        let area = toast_area(crate::platform::logical_work_area(monitor), monitor.logical, display.map(|d| d.visible_bounds()), x_screens);
+        return Placement { area, display: display.map(|d| d.id()), scale: monitor.scale_factor.max(0.1), desktop_scale: Some(desktop_scale(monitor)) };
     }
     let display = cx.primary_display();
     let area = display.as_ref().map(|d| d.visible_bounds()).unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(720.0))));
-    Placement { area, display: display.map(|d| d.id()), scale: 1.0 }
+    Placement { area, display: display.map(|d| d.id()), scale: 1.0, desktop_scale: None }
 }
 
 /// What to do when opening a toast window fails: `(fall_back_to_desktop, remember_layer_shell_refused)`.
@@ -1480,9 +1510,10 @@ fn show_window(config: NotificationConfig, preview: Option<Arc<RenderImage>>, pl
     let fallback = is_layer.then(|| config.clone());
     let config = Arc::new(config);
     let opened = cx.open_window(options, move |window, cx| {
+        crate::platform::note_opened_without_focus(window, cx);
         // Desktop pixels: on Windows GPUI's popup is turned into a plain popup at this exact place, and the pointer
         // is checked against the card's part of it.
-        let scale = window.scale_factor();
+        let scale = place.desktop_scale.unwrap_or_else(|| window.scale_factor());
         let device = |v: f32| (v * scale).round() as i32;
         let rect = (device(x), device(y), device(window_size.0), device(window_size.1));
         let margin = device(shadow_margin(layout_scale));
@@ -1494,7 +1525,7 @@ fn show_window(config: NotificationConfig, preview: Option<Arc<RenderImage>>, pl
             crate::sys::layer_toast::restrict_input(window, card);
         }
         cx.new(|cx| {
-            let mut view = NotificationWindow::new(config, layout, preview, card_rect, layout_scale);
+            let mut view = NotificationWindow::new(config, layout, preview, card_rect, layout_scale, scale);
             view.replaces = previous;
             cx.spawn_in(window, async move |this, cx| {
                 loop {
@@ -1546,6 +1577,8 @@ pub struct NotificationWindow {
     /// The card in desktop pixels (x, y, width, height) when the window opened, for where the window's place cannot
     /// be read.
     card_rect: (i32, i32, i32, i32),
+    /// Desktop pixels per point where the card is, to compare it with the pointer ([`desktop_scale`]).
+    desktop_scale: f32,
     /// The scale the card and its margin are rounded at ([`shadow_margin`]): the display's on Windows, else 1.0.
     layout_scale: f32,
     /// A hover button was pressed, so the card's own click does not run.
@@ -1567,7 +1600,7 @@ pub struct NotificationWindow {
 }
 
 impl NotificationWindow {
-    fn new(config: Arc<NotificationConfig>, layout: CardLayout, preview: Option<Arc<RenderImage>>, card_rect: (i32, i32, i32, i32), layout_scale: f32) -> Self {
+    fn new(config: Arc<NotificationConfig>, layout: CardLayout, preview: Option<Arc<RenderImage>>, card_rect: (i32, i32, i32, i32), layout_scale: f32, desktop_scale: f32) -> Self {
         let clock = ToastClock::new(config.duration, config.fade_duration, Instant::now());
         Self {
             layout_scale,
@@ -1579,6 +1612,7 @@ impl NotificationWindow {
             card_hovered: false,
             button_hovered: None,
             card_rect,
+            desktop_scale,
             button_pressed: false,
             held_button: None,
             hovered: false,
@@ -1614,7 +1648,7 @@ impl NotificationWindow {
         }
         // `UpdatePointerInside`: the pointer position itself against the card where the window is now, so a
         // notification that opens under a still pointer stays; where it is unknown, the card's hover events.
-        let scale = window.scale_factor();
+        let scale = self.desktop_scale;
         let card = crate::platform::window_rect(window).map_or(self.card_rect, |(x, y, w, h)| {
             let margin = (shadow_margin(self.layout_scale) * scale).round() as i32;
             (x + margin, y + margin, w - 2 * margin, h - 2 * margin)
@@ -2091,6 +2125,22 @@ impl Render for NotificationWindow {
 mod tests {
     use super::*;
 
+    /// Desktop pixels per point: the monitor's scale factor on Windows and Linux, pixels over points on macOS, where a
+    /// 1x display beside a 2x one is 2 pixels per point too; the scale factor when the size is unknown.
+    #[test]
+    fn the_desktop_scale_is_pixels_per_point() {
+        assert_eq!(grid_scale("macos", 2880, 1920.0, 1.5), 1.5);
+        assert_eq!(grid_scale("macos", 3840, 1920.0, 1.0), 2.0);
+        assert_eq!(grid_scale("macos", 0, 0.0, 1.25), 1.25);
+        // X11 at `Xft.dpi: 144`: xcap rounds 2560 / 1.5 down to 1706 points, but the scale is exactly 1.5.
+        assert_eq!(grid_scale("linux", 2560, 1706.0, 1.5), 1.5);
+        assert_eq!(grid_scale("linux", 1366, 1092.0, 1.25), 1.25);
+        assert_eq!(grid_scale("windows", 3840, 1920.0, 1.0), 1.0);
+        // The review's example: a 2x MacBook and a 1x screen to its right; external point 1612 reads as pixel 3224.
+        let external = grid_scale("macos", 3840, 1920.0, 1.0);
+        assert_eq!(1512.0 + (3224 - 3024) as f32 / external, 1612.0);
+    }
+
     fn general() -> TaskSettingsGeneral {
         TaskSettingsGeneral::default()
     }
@@ -2101,6 +2151,25 @@ mod tests {
 
     fn area() -> Bounds<Pixels> {
         Bounds::new(point(px(100.0), px(50.0)), size(px(1000.0), px(600.0)))
+    }
+
+    #[test]
+    fn a_toast_goes_on_its_own_monitor_of_an_x_screen() {
+        let r = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        // #1490: two 1920x1080 monitors at 2x on X11, GPUI's display the 1920x540 X screen spanning both. With no panel
+        // the toast takes its monitor's rect, not the whole screen (whose corner is on the last monitor).
+        let screen = Some(r(0.0, 0.0, 1920.0, 540.0));
+        assert_eq!(toast_area(None, (0.0, 0.0, 960.0, 540.0), screen, true), r(0.0, 0.0, 960.0, 540.0));
+        assert_eq!(toast_area(None, (960.0, 0.0, 960.0, 540.0), None, true), r(960.0, 0.0, 960.0, 540.0));
+        // A panel's work area comes first.
+        let work = r(960.0, 0.0, 960.0, 525.0);
+        assert_eq!(toast_area(Some(work), (960.0, 0.0, 960.0, 540.0), None, true), work);
+        // One monitor: the X screen is the monitor (xcap's rounding can leave it a pixel off), and the screen's bounds
+        // are kept as before.
+        assert_eq!(toast_area(None, (0.0, 0.0, 960.0, 540.0), Some(r(0.0, 0.0, 961.0, 540.0)), true), r(0.0, 0.0, 961.0, 540.0));
+        // Windows, macOS and Wayland: the display's visible bounds (without the taskbar or the Dock), as before.
+        let visible = r(0.0, 0.0, 1536.0, 824.0);
+        assert_eq!(toast_area(None, (0.0, 0.0, 1536.0, 864.0), Some(visible), false), visible);
     }
 
     #[test]

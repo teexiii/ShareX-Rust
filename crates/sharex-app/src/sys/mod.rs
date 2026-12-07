@@ -24,6 +24,8 @@ mod appkit;
 #[cfg(target_os = "macos")]
 mod macos_accessibility;
 #[cfg(target_os = "macos")]
+mod macos_locale;
+#[cfg(target_os = "macos")]
 pub use macos_accessibility::request_hotkey_permission;
 
 /// Asks for what hotkeys on media keys need, where the system asks for it (macOS's Accessibility permission). Returns
@@ -40,6 +42,59 @@ pub mod startup;
 /// Whether GPUI's display ids are the ids capture gives monitors (`sharex_capture::MonitorInfo::id`): on macOS both
 /// are the `CGDirectDisplayID`. Elsewhere they are unrelated numbers.
 pub const DISPLAY_IDS_ARE_CAPTURE_IDS: bool = cfg!(target_os = "macos");
+
+/// Whether the English labels that name the screen color picker's Ctrl+click say Cmd: on macOS the picker takes
+/// Cmd+click, as the system turns Ctrl+click into a right click (D172). Elsewhere they say Ctrl.
+pub const CMD_CLICK_LABELS: bool = cfg!(target_os = "macos");
+
+/// Makes ShareX the active app after it opens a window (`Window.Activate`): macOS doesn't activate an app for a
+/// window it orders in, so an editor opened from another process or over another app would miss the keyboard.
+#[cfg(target_os = "macos")]
+pub(crate) fn bring_app_forward(cx: &mut gpui::App) {
+    cx.activate(true);
+}
+
+/// Windows and the other systems activate a new window, and its app, themselves.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn bring_app_forward(_cx: &mut gpui::App) {}
+
+/// Whether the system draws a tray icon given as a template image in the colour of the tray's own look (macOS's menu
+/// bar, D173), so a tool's tray icon in the tray's own colour is given as one.
+pub const TRAY_TEMPLATES: bool = cfg!(target_os = "macos");
+
+/// Gives `builder` the tray icon `icon`, as a template image when `template` (macOS's `NSImage.template`).
+#[cfg(target_os = "macos")]
+pub(crate) fn tray_icon_builder(builder: tray_icon::TrayIconBuilder, icon: tray_icon::Icon, template: bool) -> tray_icon::TrayIconBuilder {
+    if template { builder.with_icon_templated(icon) } else { builder.with_icon(icon) }
+}
+
+/// Gives `builder` the tray icon `icon`; Windows has no template images ([`TRAY_TEMPLATES`]).
+#[cfg(windows)]
+pub(crate) fn tray_icon_builder(builder: tray_icon::TrayIconBuilder, icon: tray_icon::Icon, _template: bool) -> tray_icon::TrayIconBuilder {
+    builder.with_icon(icon)
+}
+
+/// Shows `icon` on `tray`, as a template image when `template` (macOS's `NSImage.template`).
+#[cfg(target_os = "macos")]
+pub(crate) fn set_tray_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon, template: bool) -> tray_icon::Result<()> {
+    if template { tray.set_icon_templated(Some(icon)) } else { tray.set_icon(Some(icon)) }
+}
+
+/// Shows `icon` on `tray`; Windows has no template images ([`TRAY_TEMPLATES`]).
+#[cfg(windows)]
+pub(crate) fn set_tray_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon, _template: bool) -> tray_icon::Result<()> {
+    tray.set_icon(Some(icon))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_front;
+#[cfg(target_os = "macos")]
+pub(crate) use macos_front::bring_opened_windows_forward;
+
+/// Windows and the other systems show a window opened from the tray menu in front, with the focus when it asked for
+/// it, themselves; activating every new window would also bring back one opened minimized or without the focus.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn bring_opened_windows_forward(_opened: &[gpui::AnyWindowHandle], _cx: &mut gpui::App) {}
 
 #[cfg(unix)]
 pub mod quit_signals;
@@ -194,6 +249,20 @@ pub enum TaskbarProgress {
     None,
     /// A normal progress bar at this many percent of 100 (`TaskbarManager.SetProgressValue`).
     Value(u64),
+}
+
+/// Atomically creates a brand-new directory at `dir` with owner-only permissions (`0700` on Unix), failing with
+/// `AlreadyExists` if any file, directory or symlink already exists at `dir`.
+pub(crate) fn create_new_dir_owner_only(dir: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().recursive(false).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
 }
 
 /// Display diagnostics: reads what the system knows about the monitors.

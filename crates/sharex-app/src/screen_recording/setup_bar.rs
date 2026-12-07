@@ -4,7 +4,7 @@ use sharex_ui::border::ScaledBorder;
 use sharex_ui::fonts::TextFont as _;
 use sharex_ui::tooltip::TooltipExt as _;
 use super::region_border::{BorderAccent, RegionOutlineWindow};
-use crate::actions_toolbar::{self, Rect, Screen};
+use crate::actions_toolbar::{self, Rect};
 use crate::mouse_highlighter_settings::MouseHighlighterSettings;
 use gpui::{
     canvas, div, point, prelude::FluentBuilder, px, size, App, AppContext, Bounds, Context,
@@ -42,6 +42,23 @@ const BUTTON_HEIGHT: f32 = 36.0;
 const ARROW_MIN_WIDTH: f32 = 30.0;
 const CLOSE_SIZE: f32 = 28.0;
 const REGION_GAP_LOGICAL: f32 = 8.0;
+/// What the bar's controls are made of, shared by the layout and by [`estimated_bar_width`].
+const CONTROL_PAD_X: f32 = 10.0;
+const CONTROL_GAP: f32 = 6.0;
+const CONTROL_MARGIN: f32 = 3.0;
+const CONTROL_BORDER: f32 = 2.0;
+const CONTROL_ICON: f32 = 16.0;
+/// The card around the toolbar: 2 px of padding and a 1 px border on each side.
+const CARD_FRAME: f32 = 6.0;
+/// The size of a button's label, and of the On or Off text of a toggle.
+const LABEL_SIZE: f32 = 13.0;
+const STATE_SIZE: f32 = 11.0;
+/// With no font to measure with, a character is this wide in ems: 8 px at 13 px, wider than any character of the
+/// bundled Inter's English labels (Camera is 8.0 at most). A full-width character is 1 em.
+const FALLBACK_CHAR_EM: f32 = 8.0 / 13.0;
+/// `Math.Max(280, work.Width / scaling - 16)`: the bar keeps 8 px at each edge of the screen, and is at least 280.
+const MIN_BAR_WIDTH: f32 = 280.0;
+const SCREEN_INSET: f32 = 16.0;
 
 /// Draft copy of settings edited in `ScreenRecorderBarWindow` (`ScreenRecorderBarSettings.cs`).
 ///
@@ -504,6 +521,26 @@ impl CameraPreviewLayout {
     }
 }
 
+/// Controls shown in the setup bar's central input strip (`ScreenRecorderBarWindow`).
+///
+/// `Highlighter` is included only on platforms that have a mouse highlighter backend
+/// (`sharex_tools::mouse_highlighter::AVAILABLE`: Windows and Linux, D147/D164, #1535).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupBarInput {
+    Source(usize),
+    Cursor,
+    Highlighter,
+}
+
+pub fn setup_bar_inputs(source_count: usize, highlighter_available: bool) -> Vec<SetupBarInput> {
+    let mut items: Vec<SetupBarInput> = (0..source_count).map(SetupBarInput::Source).collect();
+    items.push(SetupBarInput::Cursor);
+    if highlighter_available {
+        items.push(SetupBarInput::Highlighter);
+    }
+    items
+}
+
 /// Which inline popover panel is currently expanded below the setup bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivePanel {
@@ -552,6 +589,9 @@ pub struct ScreenRecorderBarWindow {
     outline: Option<WindowHandle<RegionOutlineWindow>>,
     reply: Option<async_channel::Sender<SetupBarResult>>,
     closed: bool,
+    /// Whether the bar fits itself to the screen it is on as it moves (`PositionChanged`): a normal window, where the
+    /// user can drag it to another screen; not the layer-shell surface, which sits where its margins put it.
+    refits_on_move: bool,
     focus: FocusHandle,
     panel_scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -585,13 +625,18 @@ pub fn open(
     let initial_error = validate_sources(&initial_sources, &draft.capture).map(str::to_string);
 
     let show_labels = draft.capture.screen_record_show_button_labels;
-    let bar_width = estimated_bar_width(native, gif, show_labels);
     let bar_height = estimated_bar_height(None, initial_error.is_some());
-    let screens = actions_toolbar::screens();
-    let screen = screen_for_region(&screens, region);
-    let (scale, work) = screen.map_or(
-        (1.0, Rect::new(0, 0, 1920, 1080)),
-        |s| (s.scale, s.work),
+    let center = (
+        region.x + region.width as i32 / 2,
+        region.y + region.height as i32 / 2,
+    );
+    let (work, scale) = super::region_border::desktop_screen_at(center)
+        .unwrap_or((Rect::new(0, 0, 1920, 1080), 1.0));
+    // Never wider than the screen it opens on (#1554); the inputs row shrinks to fit.
+    let bar_width = fit_width(
+        estimated_bar_width(native, gif, show_labels, sharex_tools::mouse_highlighter::AVAILABLE, &TextMeter::new(cx)),
+        work.width,
+        scale,
     );
     let pos = position_near_region(region, (bar_width, bar_height), work, scale);
     let logical_size = size(px(bar_width), px(bar_height));
@@ -677,6 +722,7 @@ pub fn open(
                         outline: outline_layer,
                         reply: Some(tx_layer),
                         closed: false,
+                        refits_on_move: false,
                         focus,
                         panel_scroll: ScrollHandle::new(),
                         _subscriptions: vec![activation],
@@ -728,6 +774,8 @@ pub fn open(
                     this.close_panel(window, cx);
                 }
             });
+            // `PositionChanged += ClampToScreen`: a bar moved to another screen takes that screen's width.
+            let moved = cx.observe_window_bounds(window, |this: &mut ScreenRecorderBarWindow, window, cx| this.refit_after_move(window, cx));
             ScreenRecorderBarWindow {
                 draft: draft_rc,
                 gif,
@@ -744,9 +792,10 @@ pub fn open(
                 outline,
                 reply: Some(tx),
                 closed: false,
+                refits_on_move: true,
                 focus,
                 panel_scroll: ScrollHandle::new(),
-                _subscriptions: vec![activation],
+                _subscriptions: vec![activation, moved],
             }
         });
         let weak = view.downgrade();
@@ -766,28 +815,127 @@ pub fn open(
     Ok((handle, rx))
 }
 
-fn screen_for_region(screens: &[Screen], region: PixelRect) -> Option<&Screen> {
-    let cx = region.x + region.width as i32 / 2;
-    let cy = region.y + region.height as i32 / 2;
-    actions_toolbar::screen_at(screens, (cx, cy))
+/// The bar's logical `width`, held to the work area's width (`work_width_px`, in pixels) less 16 px as C# does
+/// (`MaxWidth`), and at least 280, so a bar with every control and long labels never opens wider than the screen.
+/// What does not fit scrolls in the inputs row.
+fn fit_width(width: f32, work_width_px: i32, scale: f32) -> f32 {
+    width.min((work_width_px as f32 / scale.max(0.5) - SCREEN_INSET).floor().max(MIN_BAR_WIDTH))
 }
 
-fn estimated_bar_width(native: bool, gif: bool, show_labels: bool) -> f32 {
-    if show_labels {
-        if native && !gif {
-            860.0
-        } else if native {
-            640.0
-        } else {
-            540.0
-        }
-    } else if native && !gif {
-        500.0
-    } else if native {
-        380.0
-    } else {
-        320.0
+/// The width the bar takes after it moved (`ClampToScreen` on `PositionChanged`): what [`fit_width`] gives at the work
+/// area it is on now, or `None` while the bar already has that width (within a pixel, which a window's whole-pixel size
+/// can differ by), so a move inside a screen, or the resize this asks for, asks for nothing more. A bar dragged to a
+/// narrower screen gets that screen's maximum, and one dragged back gets the width of its content again.
+fn refit_width(current: f32, wanted: f32, work_width_px: i32, scale: f32) -> Option<f32> {
+    let fitted = fit_width(wanted, work_width_px, scale);
+    ((fitted - current).abs() >= 1.0).then_some(fitted)
+}
+
+/// Whether `c` is drawn full width: CJK ideographs, kana, Hangul, and the full-width forms. Accented Latin and
+/// other alphabets are as wide as ASCII letters.
+fn is_full_width(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F // Hangul Jamo
+        | 0x2E80..=0x303E // CJK radicals, symbols and punctuation
+        | 0x3041..=0x33FF // Kana, Bopomofo, CJK strokes and compatibility
+        | 0x3400..=0x4DBF // CJK extension A
+        | 0x4E00..=0x9FFF // CJK ideographs
+        | 0xA960..=0xA97F // Hangul Jamo extended
+        | 0xAC00..=0xD7A3 // Hangul syllables
+        | 0xF900..=0xFAFF // CJK compatibility ideographs
+        | 0xFE30..=0xFE6F // CJK compatibility forms
+        | 0xFF01..=0xFF60 // Full-width forms
+        | 0xFFE0..=0xFFE6
+        | 0x20000..=0x3FFFD // CJK extensions B and later
+    )
+}
+
+/// `text` at `size` with no font to measure it with: [`FALLBACK_CHAR_EM`] a character, and a full-width character
+/// is 1 em.
+fn estimated_text_width(text: &str, size: f32) -> f32 {
+    text.chars().map(|c| if is_full_width(c) { size } else { size * FALLBACK_CHAR_EM }).sum()
+}
+
+/// How the widths of the bar's texts are measured: with the theme font as GPUI shapes it, which is what the labels
+/// are drawn in, and with [`estimated_text_width`] where there is no font to measure with.
+struct TextMeter<'a> {
+    measure: Option<Measure<'a>>,
+}
+
+/// The width of a text at a size.
+type Measure<'a> = Box<dyn Fn(&str, f32) -> f32 + 'a>;
+
+impl<'a> TextMeter<'a> {
+    /// Measures in the theme's font (the weight the bar's text has) with the app's text system, which needs no window.
+    fn new(cx: &'a App) -> Self {
+        let font = sharex_ui::fonts::font(Theme::get(cx).font_family);
+        let shaper = sharex_ui::fonts::Shaper::new(cx);
+        Self { measure: Some(Box::new(move |text, size| shaper.width(text, &font, size))) }
     }
+
+    /// No font: every text is estimated (the tests have no window to measure in).
+    #[cfg(test)]
+    fn estimate_only() -> Self {
+        Self { measure: None }
+    }
+
+    /// The width of `text` at `size`, rounded up. A measure that gives nothing for text (no font) is the estimate.
+    fn width(&self, text: &str, size: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        match self.measure.as_ref().map(|measure| measure(text, size)) {
+            Some(width) if width.is_finite() && width > 0.0 => width.ceil(),
+            _ => estimated_text_width(text, size).ceil(),
+        }
+    }
+}
+
+/// A button of the bar with its margins: its icon, and with labels its text. `state` is the On or Off text of a
+/// toggle. A split button adds its arrow.
+fn button_width(label: Option<&str>, state: bool, split: bool, show_labels: bool, meter: &TextMeter) -> f32 {
+    let mut width = 2.0 * CONTROL_PAD_X + CONTROL_ICON + CONTROL_BORDER + 2.0 * CONTROL_MARGIN;
+    if show_labels && let Some(label) = label {
+        width += CONTROL_GAP + meter.width(label, LABEL_SIZE);
+        if state {
+            let on_off = meter.width(tr(m::ScreenRecorderBar_On), STATE_SIZE).max(meter.width(tr(m::ScreenRecorderBar_Off), STATE_SIZE));
+            width += CONTROL_GAP + on_off;
+        }
+    }
+    if split {
+        width += ARROW_MIN_WIDTH;
+    }
+    width
+}
+
+/// The width of each control the bar shows, as laid out in `render`: the grip, Record, Start delay, the sources
+/// (System audio and Microphone for a native video recording, Camera for any native one), Cursor, Mouse
+/// highlighter where it is available, Options and Close.
+fn bar_control_widths(native: bool, gif: bool, show_labels: bool, highlighter_available: bool, meter: &TextMeter) -> Vec<f32> {
+    let sources = (if native && !gif { 2 } else { 0 }) + usize::from(native);
+    let mut widths = vec![
+        GRIP_WIDTH,
+        button_width(Some(tr(m::ScreenRecorderBar_Record)), false, false, show_labels, meter),
+        button_width(Some(tr(m::ScreenRecorderBar_StartDelay)), true, true, show_labels, meter),
+    ];
+    let source_labels = [tr(m::ScreenRecorderBar_SystemAudio), tr(m::ScreenRecorderBar_Microphone), tr(m::ScreenRecorderBar_Camera)];
+    let shown = if native && !gif { &source_labels[..] } else { &source_labels[2..] };
+    for label in shown.iter().take(sources) {
+        widths.push(button_width(Some(label), true, true, show_labels, meter));
+    }
+    widths.push(button_width(Some(tr(m::ScreenRecorderBar_Cursor)), true, false, show_labels, meter));
+    if highlighter_available {
+        widths.push(button_width(Some(tr(m::MouseHighlighter)), true, true, show_labels, meter));
+    }
+    widths.push(button_width(Some(tr(m::ScreenRecorderBar_Options)), false, false, show_labels, meter));
+    widths.push(CLOSE_SIZE + 2.0 * CONTROL_MARGIN);
+    widths
+}
+
+/// The width the bar opens at: every control it shows, side by side, in the card. The controls are not squeezed
+/// when a source or the Mouse highlighter is left out (#1554), as the width follows what is shown.
+fn estimated_bar_width(native: bool, gif: bool, show_labels: bool, highlighter_available: bool, meter: &TextMeter) -> f32 {
+    (bar_control_widths(native, gif, show_labels, highlighter_available, meter).iter().sum::<f32>() + CARD_FRAME).ceil()
 }
 
 fn estimated_bar_height(active_panel: Option<ActivePanel>, has_error: bool) -> f32 {
@@ -862,6 +1010,9 @@ impl ScreenRecorderBarWindow {
     }
 
     fn toggle_panel(&mut self, panel: ActivePanel, window: &mut Window, cx: &mut Context<Self>) {
+        if panel == ActivePanel::Highlighter && !sharex_tools::mouse_highlighter::AVAILABLE {
+            return;
+        }
         if self.active_panel == Some(panel) {
             self.close_panel(window, cx);
             return;
@@ -899,21 +1050,61 @@ impl ScreenRecorderBarWindow {
         cx.notify();
     }
 
-    fn resize_for_panel(&self, window: &mut Window, cx: &mut App) {
+    /// The width the bar's content wants, before it is held to the screen: its controls (or the open panel's width,
+    /// when that is wider).
+    fn wanted_width(&self, cx: &App) -> f32 {
         let show_labels = self.draft.borrow().capture.screen_record_show_button_labels;
-        let width = estimated_bar_width(self.native, self.gif, show_labels).max(match self.active_panel {
+        estimated_bar_width(
+            self.native,
+            self.gif,
+            show_labels,
+            sharex_tools::mouse_highlighter::AVAILABLE,
+            &TextMeter::new(cx),
+        )
+        .max(match self.active_panel {
             Some(ActivePanel::Highlighter) => 460.0,
             Some(ActivePanel::Camera) => 420.0,
             Some(_) => 380.0,
             None => 0.0,
-        });
+        })
+    }
+
+    /// The work area and the scale of the screen the bar's top left corner is on (`Screens.ScreenFromPoint(Position)`),
+    /// in desktop pixels. `None` where the window can't be placed on one.
+    fn screen(window: &Window) -> Option<(Rect, f32)> {
+        let origin = crate::platform::placed_window_rect(window)
+            .map(|r| (r.0, r.1))
+            .or_else(|| actions_toolbar::to_physical(window.bounds().origin))?;
+        super::region_border::desktop_screen_at(origin)
+    }
+
+    /// `PositionChanged`: the bar was moved, maybe to a screen that is narrower or wider than the one it fitted. When
+    /// the width it fits there differs from its own, it is resized, as [`Self::resize_for_panel`] does. The resize is
+    /// asked for after the update the move was reported in (the window system reports the new size at once and GPUI
+    /// can't take that inside it), and it gives the width [`refit_width`] wants, so the move it causes asks for nothing.
+    fn refit_after_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed || !self.refits_on_move {
+            return;
+        }
+        let Some((work, scale)) = Self::screen(window) else { return };
+        let current = f32::from(window.bounds().size.width);
+        if refit_width(current, self.wanted_width(cx), work.width, scale).is_some() {
+            cx.defer_in(window, |this, window, cx| this.resize_for_panel(window, cx));
+        }
+    }
+
+    fn resize_for_panel(&self, window: &mut Window, cx: &mut App) {
+        let wanted_width = self.wanted_width(cx);
         let height = estimated_bar_height(self.active_panel, self.error_message.is_some());
-        let scale = window.scale_factor().max(0.5);
         match crate::platform::window_rect(window) {
             Some((x, y, _, _)) => {
                 let screens = actions_toolbar::screens();
-                let work = actions_toolbar::screen_at(&screens, (x, y))
-                    .map_or(Rect::new(0, 0, 1920, 1080), |s| s.work);
+                let screen = actions_toolbar::screen_at(&screens, (x, y));
+                let work = screen.map_or(Rect::new(0, 0, 1920, 1080), |s| s.work);
+                // The scale of the screen the bar is on, not the window's own, which is the one of the screen it came
+                // from until the system tells GPUI it moved.
+                let scale = screen.map_or_else(|| window.scale_factor(), |s| s.scale).max(0.5);
+                let width = fit_width(wanted_width, work.width, scale);
                 let (cx_pos, cy_pos) = clamp_to_work_area((x, y), (width, height), work, scale);
                 crate::platform::set_window_rect(
                     window,
@@ -926,7 +1117,14 @@ impl ScreenRecorderBarWindow {
                     cx,
                 );
             }
-            None => window.resize(size(px(width), px(height))),
+            None => {
+                // Without desktop coordinates for the window only its size follows, held to the screen it is on.
+                let width = match Self::screen(window) {
+                    Some((work, scale)) if self.refits_on_move => fit_width(wanted_width, work.width, scale),
+                    _ => wanted_width,
+                };
+                window.resize(size(px(width), px(height)))
+            }
         }
     }
 
@@ -1009,10 +1207,10 @@ impl ScreenRecorderBarWindow {
         let base = div()
             .id(id)
             .h(px(BUTTON_HEIGHT))
-            .px(px(10.0))
+            .px(px(CONTROL_PAD_X))
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(CONTROL_GAP))
             .scaled_border(1.0)
             .when(split_left, |d| d.rounded_l(px(5.0)))
             .when(!split_left, |d| d.rounded(px(5.0)))
@@ -1033,7 +1231,7 @@ impl ScreenRecorderBarWindow {
             // Start delay and the sources: `TwoLineToolTip`, centred. The cursor and highlighter's one line is the same
             // either way. None on a disabled toggle (a missing source that is off), which keeps it as its help text.
             .map(|d| if enabled { d.centered_tip(tooltip_text.clone()) } else { sharex_ui::a11y::help_text(d, tooltip_text.clone()) })
-            .child(icon(glyph, 16.0, fg));
+            .child(icon(glyph, CONTROL_ICON, fg));
 
         if show_labels {
             let state_text = if checked {
@@ -1815,9 +2013,10 @@ impl Render for ScreenRecorderBarWindow {
         // Red Record button (#B8323F / #CA3E4B / #A02935).
         let record_btn = div()
             .id("sr-bar-record")
+            .flex_none()
             .h(px(BUTTON_HEIGHT))
-            .px(px(10.0))
-            .mx(px(3.0))
+            .px(px(CONTROL_PAD_X))
+            .mx(px(CONTROL_MARGIN))
             .rounded(px(5.0))
             .bg(hsla(RECORD_BG))
             .scaled_border(1.0)
@@ -1852,8 +2051,9 @@ impl Render for ScreenRecorderBarWindow {
         );
         let start_delay = div()
             .flex()
+            .flex_none()
             .items_center()
-            .mx(px(3.0))
+            .mx(px(CONTROL_MARGIN))
             .child(
                 self.render_toggle_button(
                     "sr-bar-delay-toggle",
@@ -1886,144 +2086,170 @@ impl Render for ScreenRecorderBarWindow {
                 ),
             );
 
-        // Sources (System audio, Microphone, Camera) + Cursor + Mouse highlighter.
-        let mut inputs = div().flex().items_center().flex_1().min_w_0();
-        for (idx, source) in self.sources.iter().enumerate() {
-            let kind = source.kind;
-            let enabled = source.is_enabled(&capture);
-            let interactive = enabled || source.available;
-            let detail = source.tooltip_detail(source.selected_id(&capture));
-            let tip = format!("{}\n{detail}", kind.label());
-            let (toggle_id, arrow_id, panel_id) = match kind {
-                SourceKind::SystemAudio => (
-                    "sr-bar-sys-audio-toggle",
-                    "sr-bar-sys-audio-arrow",
-                    ActivePanel::SystemAudio,
-                ),
-                SourceKind::Microphone => (
-                    "sr-bar-mic-toggle",
-                    "sr-bar-mic-arrow",
-                    ActivePanel::Microphone,
-                ),
-                SourceKind::Camera => {
-                    ("sr-bar-cam-toggle", "sr-bar-cam-arrow", ActivePanel::Camera)
-                }
-            };
-            inputs = inputs.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .mx(px(3.0))
-                    .child(
-                        self.render_toggle_button(
-                            toggle_id,
-                            kind.label(),
-                            kind.icon(),
-                            enabled,
-                            interactive,
-                            show_labels,
-                            tip,
-                            true,
-                            &p,
-                        )
-                        .when(interactive, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
-                                let had_error = this.error_message.is_some();
-                                {
-                                    let mut d = this.draft.borrow_mut();
-                                    if let Some(src) = this.sources.get_mut(idx) {
-                                        src.refresh(&d.capture);
-                                        let next = !src.is_enabled(&d.capture);
-                                        src.set_enabled(&mut d.capture, next && src.available);
-                                    }
-                                    this.error_message =
-                                        validate_sources(&this.sources, &d.capture)
-                                            .map(str::to_string);
-                                }
-                                if had_error != this.error_message.is_some() {
-                                    this.resize_for_panel(window, cx);
-                                }
-                                cx.notify();
-                            }))
-                        }),
-                    )
-                    .child(
-                        self.render_split_arrow(arrow_id, kind.label(), &p).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.toggle_panel(panel_id, window, cx);
-                            }),
+        // Sources (System audio, Microphone, Camera) + Cursor + Mouse highlighter (where available, D164/#1535).
+        // They take the room the fixed controls leave, and scroll sideways where it is less than they need (a bar held to
+        // a narrow screen, #1554), as C#'s `ScrollViewer` with an `Auto` horizontal bar does; Record, Start delay,
+        // Options and Close stay in place.
+        let inputs_scroll = sharex_ui::focus::keyed_scroll("sr-bar-inputs", window, cx);
+        let mut inputs = div()
+            .id("sr-bar-inputs")
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll()
+            .track_scroll(&inputs_scroll)
+            // `VerticalScrollBarVisibility = Disabled`: the wheel doesn't scroll the row up and down.
+            .restrict_scroll_to_axis();
+        for item in setup_bar_inputs(self.sources.len(), sharex_tools::mouse_highlighter::AVAILABLE) {
+            match item {
+                SetupBarInput::Source(idx) => {
+                    let Some(source) = self.sources.get(idx) else {
+                        continue;
+                    };
+                    let kind = source.kind;
+                    let enabled = source.is_enabled(&capture);
+                    let interactive = enabled || source.available;
+                    let detail = source.tooltip_detail(source.selected_id(&capture));
+                    let tip = format!("{}\n{detail}", kind.label());
+                    let (toggle_id, arrow_id, panel_id) = match kind {
+                        SourceKind::SystemAudio => (
+                            "sr-bar-sys-audio-toggle",
+                            "sr-bar-sys-audio-arrow",
+                            ActivePanel::SystemAudio,
                         ),
-                    ),
-            );
+                        SourceKind::Microphone => (
+                            "sr-bar-mic-toggle",
+                            "sr-bar-mic-arrow",
+                            ActivePanel::Microphone,
+                        ),
+                        SourceKind::Camera => {
+                            ("sr-bar-cam-toggle", "sr-bar-cam-arrow", ActivePanel::Camera)
+                        }
+                    };
+                    inputs = inputs.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .mx(px(CONTROL_MARGIN))
+                            .child(
+                                self.render_toggle_button(
+                                    toggle_id,
+                                    kind.label(),
+                                    kind.icon(),
+                                    enabled,
+                                    interactive,
+                                    show_labels,
+                                    tip,
+                                    true,
+                                    &p,
+                                )
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(move |this, _, window, cx| {
+                                        let had_error = this.error_message.is_some();
+                                        {
+                                            let mut d = this.draft.borrow_mut();
+                                            if let Some(src) = this.sources.get_mut(idx) {
+                                                src.refresh(&d.capture);
+                                                let next = !src.is_enabled(&d.capture);
+                                                src.set_enabled(&mut d.capture, next && src.available);
+                                            }
+                                            this.error_message =
+                                                validate_sources(&this.sources, &d.capture)
+                                                    .map(str::to_string);
+                                        }
+                                        if had_error != this.error_message.is_some() {
+                                            this.resize_for_panel(window, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                }),
+                            )
+                            .child(
+                                self.render_split_arrow(arrow_id, kind.label(), &p).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.toggle_panel(panel_id, window, cx);
+                                    }),
+                                ),
+                            ),
+                    );
+                }
+                SetupBarInput::Cursor => {
+                    let cursor_on = capture.screen_record_show_cursor;
+                    inputs = inputs.child(
+                        div().flex_none().mx(px(CONTROL_MARGIN)).child(
+                            self.render_toggle_button(
+                                "sr-bar-cursor",
+                                tr(m::ScreenRecorderBar_Cursor),
+                                i::POINTER,
+                                cursor_on,
+                                true,
+                                show_labels,
+                                tr(m::ScreenRecorderBar_Cursor).to_string(),
+                                false,
+                                &p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let c = &mut this.draft.borrow_mut().capture;
+                                c.screen_record_show_cursor = !c.screen_record_show_cursor;
+                                cx.notify();
+                            })),
+                        ),
+                    );
+                }
+                SetupBarInput::Highlighter => {
+                    let hl_on = capture.screen_record_mouse_highlighter;
+                    inputs = inputs.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .mx(px(CONTROL_MARGIN))
+                            .child(
+                                self.render_toggle_button(
+                                    "sr-bar-highlighter-toggle",
+                                    tr(m::MouseHighlighter),
+                                    i::POINTER_CLICK,
+                                    hl_on,
+                                    true,
+                                    show_labels,
+                                    tr(m::MouseHighlighter).to_string(),
+                                    true,
+                                    &p,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let c = &mut this.draft.borrow_mut().capture;
+                                    c.screen_record_mouse_highlighter =
+                                        !c.screen_record_mouse_highlighter;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                self.render_split_arrow(
+                                    "sr-bar-highlighter-arrow",
+                                    tr(m::MouseHighlighter),
+                                    &p,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_panel(ActivePanel::Highlighter, window, cx);
+                                })),
+                            ),
+                    );
+                }
+            }
         }
 
-        // Cursor toggle.
-        let cursor_on = capture.screen_record_show_cursor;
-        inputs = inputs.child(
-            div().mx(px(3.0)).child(
-                self.render_toggle_button(
-                    "sr-bar-cursor",
-                    tr(m::ScreenRecorderBar_Cursor),
-                    i::POINTER,
-                    cursor_on,
-                    true,
-                    show_labels,
-                    tr(m::ScreenRecorderBar_Cursor).to_string(),
-                    false,
-                    &p,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let c = &mut this.draft.borrow_mut().capture;
-                    c.screen_record_show_cursor = !c.screen_record_show_cursor;
-                    cx.notify();
-                })),
-            ),
-        );
-
-        // Mouse highlighter split button.
-        let hl_on = capture.screen_record_mouse_highlighter;
-        inputs = inputs.child(
-            div()
-                .flex()
-                .items_center()
-                .mx(px(3.0))
-                .child(
-                    self.render_toggle_button(
-                        "sr-bar-highlighter-toggle",
-                        tr(m::MouseHighlighter),
-                        i::POINTER_CLICK,
-                        hl_on,
-                        true,
-                        show_labels,
-                        tr(m::MouseHighlighter).to_string(),
-                        true,
-                        &p,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let c = &mut this.draft.borrow_mut().capture;
-                        c.screen_record_mouse_highlighter = !c.screen_record_mouse_highlighter;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    self.render_split_arrow(
-                        "sr-bar-highlighter-arrow",
-                        tr(m::MouseHighlighter),
-                        &p,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_panel(ActivePanel::Highlighter, window, cx);
-                    })),
-                ),
-        );
+        let inputs = inputs.child(sharex_ui::scroll_bar::horizontal(&inputs_scroll));
 
         // Options gear button.
         let hover_bg = hsla(p.control_background_hover);
         let options_btn = div()
             .id("sr-bar-options")
+            .flex_none()
             .h(px(BUTTON_HEIGHT))
-            .px(px(10.0))
-            .mx(px(3.0))
+            .px(px(CONTROL_PAD_X))
+            .mx(px(CONTROL_MARGIN))
             .rounded(px(5.0))
             .scaled_border(1.0)
             .border_color(hsla(p.border))
@@ -2046,8 +2272,9 @@ impl Render for ScreenRecorderBarWindow {
         // Close / Cancel button (28x28).
         let close_btn = div()
             .id("sr-bar-cancel")
+            .flex_none()
             .size(px(CLOSE_SIZE))
-            .mx(px(3.0))
+            .mx(px(CONTROL_MARGIN))
             .rounded(px(4.0))
             .flex()
             .items_center()
@@ -2294,5 +2521,265 @@ mod tests {
         assert!(!start_delay_label(5.0).is_empty());
         let sep = sharex_core::locale::decimal_separator();
         assert!(start_delay_label(2.5).starts_with(&format!("2{sep}5 ")));
+    }
+
+    #[test]
+    fn setup_bar_hides_mouse_highlighter_when_backend_unavailable() {
+        assert_eq!(
+            setup_bar_inputs(3, true),
+            vec![
+                SetupBarInput::Source(0),
+                SetupBarInput::Source(1),
+                SetupBarInput::Source(2),
+                SetupBarInput::Cursor,
+                SetupBarInput::Highlighter,
+            ]
+        );
+        assert_eq!(
+            setup_bar_inputs(3, false),
+            vec![
+                SetupBarInput::Source(0),
+                SetupBarInput::Source(1),
+                SetupBarInput::Source(2),
+                SetupBarInput::Cursor,
+            ]
+        );
+        assert_eq!(setup_bar_inputs(0, false), vec![SetupBarInput::Cursor]);
+
+        english();
+        for (native, gif, show_labels, highlighter) in all_bar_cases() {
+            let controls = bar_control_widths(native, gif, show_labels, highlighter, &estimate());
+            // The bar shows what `render` shows: the sources a native video recording has (System audio, Microphone,
+            // Camera), or just the camera of a GIF, with Cursor and the highlighter from `setup_bar_inputs`, between
+            // the grip, Record and Start delay in front and Options and Close behind.
+            let sources = if native && !gif { 3 } else { usize::from(native) };
+            let inputs = setup_bar_inputs(sources, highlighter);
+            assert_eq!(controls.len(), 5 + inputs.len(), "{native} {gif} {show_labels} {highlighter}");
+            // Each control has room for its icon and margins, and the bar for all of them and the card.
+            assert!(controls.iter().all(|w| *w >= GRIP_WIDTH), "{native} {gif} {show_labels} {highlighter}: {controls:?}");
+            let estimate = estimated_bar_width(native, gif, show_labels, highlighter, &estimate());
+            assert!(estimate > GRIP_WIDTH * controls.len() as f32, "{native} {gif} {show_labels} {highlighter}: {estimate}");
+        }
+    }
+
+    /// The tests that read `tr()` run in English, as the other tests do.
+    fn english() {
+        sharex_l10n::set_language("en");
+    }
+
+    /// The widths with no font to measure with: the estimate, which the tests can check without a window.
+    fn estimate() -> TextMeter<'static> {
+        TextMeter::estimate_only()
+    }
+
+    /// A bar dragged from a wide screen to a narrow one takes the narrow screen's maximum (C# `ClampToScreen` on
+    /// `PositionChanged`, `MaxWidth = max(280, work / scale - 16)`), and takes its content width again on the way back.
+    #[test]
+    fn a_bar_moved_to_a_narrower_screen_takes_that_screens_width() {
+        // 1262 px of controls, opened on 1920 px at 1.0, dragged to a 1366 px screen at 1.0 and to 1280 px at 2.0.
+        assert_eq!(refit_width(1262.0, 1262.0, 1366, 1.0), None);
+        assert_eq!(refit_width(1262.0, 1262.0, 1280, 1.0), None);
+        assert_eq!(refit_width(1262.0, 1262.0, 1024, 1.0), Some(1008.0));
+        assert_eq!(refit_width(1262.0, 1262.0, 1280, 2.0), Some(624.0));
+        // A narrow screen's bar dragged back to the wide one gets its content width again.
+        assert_eq!(refit_width(624.0, 1262.0, 1920, 1.0), Some(1262.0));
+        // A screen narrower than the 280 floor gives the floor.
+        assert_eq!(refit_width(1262.0, 1262.0, 200, 1.0), Some(280.0));
+    }
+
+    /// A move inside a screen, a drag that goes on, and the bar the resize just made all ask for nothing, so the resize
+    /// can't loop and the bar isn't fought over while it is dragged. A window's whole-pixel size is within a pixel.
+    #[test]
+    fn a_bar_that_fits_where_it_is_isnt_resized() {
+        assert_eq!(refit_width(1008.0, 1262.0, 1024, 1.0), None);
+        assert_eq!(refit_width(1008.4, 1262.0, 1024, 1.0), None);
+        assert_eq!(refit_width(624.0, 1262.0, 1280, 2.0), None);
+        // 1520 logical px at 1.25 is 1900 device px; a window a device pixel wider reports 1520.8 and is within a pixel.
+        assert_eq!(refit_width(1520.0, 2000.0, 1920, 1.25), None);
+        assert_eq!(refit_width(1520.8, 2000.0, 1920, 1.25), None);
+        // The width after one refit is stable: asking again is the same as not moving.
+        let first = refit_width(1262.0, 1262.0, 1024, 1.0).unwrap();
+        assert_eq!(refit_width(first, 1262.0, 1024, 1.0), None);
+        // A panel that makes the content narrower than the screen's maximum is kept as it is.
+        assert_eq!(refit_width(380.0, 380.0, 1920, 1.0), None);
+    }
+
+    #[test]
+    fn the_bar_never_opens_wider_than_the_work_area_less_16_px() {
+        // A 1366 px wide screen: C# keeps 8 px at each edge (`Math.Max(280, work.Width / scaling - 16)`); a narrower
+        // bar is not changed.
+        assert_eq!(fit_width(1500.0, 1366, 1.0), 1350.0);
+        assert_eq!(fit_width(860.0, 1366, 1.0), 860.0);
+        // The work area is in pixels, the bar in logical pixels: 1280 px at 2x is 640 logical px, and 624 with the margin.
+        assert_eq!(fit_width(860.0, 1280, 2.0), 624.0);
+        assert_eq!(fit_width(500.0, 1280, 2.0), 500.0);
+        // A fractional scale rounds down, so the window in pixels (width * scale, rounded up) still fits.
+        let fitted = fit_width(2000.0, 1920, 1.25);
+        assert_eq!(fitted, 1520.0);
+        assert!((fitted * 1.25).ceil() as i32 <= 1920 - 20);
+        // Never narrower than 280, however small the screen.
+        assert_eq!(fit_width(860.0, 200, 1.0), 280.0);
+        assert_eq!(fit_width(860.0, 500, 2.0), 280.0);
+        assert_eq!(fit_width(860.0, 600, 2.0), 284.0);
+        assert_eq!(fit_width(250.0, 200, 1.0), 250.0);
+        // Nonsense scale is treated as 0.5 as `clamp_to_work_area` does.
+        assert_eq!(fit_width(5000.0, 1000, 0.0), 1984.0);
+    }
+
+    /// The width of the English labels in Inter Regular at 13 px (and On and Off at 11 px) as the font's advances add
+    /// up (fontTools, `crates/sharex-ui/assets/fonts/Inter-Regular.ttf`), rounded up; GPUI's shaped width is this
+    /// less kerning.
+    const INTER_WIDTHS: &[(&str, f32, f32)] = &[
+        ("Record", 13.0, 43.8),
+        ("Start delay", 13.0, 66.87),
+        ("System audio", 13.0, 83.37),
+        ("Microphone", 13.0, 73.03),
+        ("Camera", 13.0, 47.83),
+        ("Cursor", 13.0, 41.23),
+        ("Mouse highlighter", 13.0, 110.17),
+        ("Options", 13.0, 47.79),
+        ("On", 11.0, 14.81),
+        ("Off", 11.0, 16.31),
+    ];
+
+    #[test]
+    fn the_estimate_is_no_narrower_than_the_bundled_font_it_stands_in_for() {
+        // 6.5 px a character (the first estimate) is 39 px for Camera, which is 47.8 in Inter (#1554).
+        for &(text, size, real) in INTER_WIDTHS.iter().filter(|w| w.1 == LABEL_SIZE) {
+            let estimated = estimated_text_width(text, size);
+            assert!(estimated >= real, "{text}: estimated {estimated}, Inter {real}");
+            // And not absurdly wide: under 1.5x.
+            assert!(estimated < real * 1.5, "{text}: estimated {estimated}, Inter {real}");
+        }
+        // The state text is the wider of On and Off.
+        let state = |f: &dyn Fn(&str) -> f32| f("On").max(f("Off"));
+        let real = state(&|t| INTER_WIDTHS.iter().find(|w| w.0 == t).unwrap().2);
+        let estimated = state(&|t| estimated_text_width(t, STATE_SIZE));
+        assert!(estimated >= real && estimated < real * 1.5, "On or Off: estimated {estimated}, Inter {real}");
+        // The labels the bar shows are these texts.
+        english();
+        for (key, text) in [
+            (m::ScreenRecorderBar_Record, "Record"),
+            (m::ScreenRecorderBar_StartDelay, "Start delay"),
+            (m::ScreenRecorderBar_SystemAudio, "System audio"),
+            (m::ScreenRecorderBar_Microphone, "Microphone"),
+            (m::ScreenRecorderBar_Camera, "Camera"),
+            (m::ScreenRecorderBar_Cursor, "Cursor"),
+            (m::MouseHighlighter, "Mouse highlighter"),
+            (m::ScreenRecorderBar_Options, "Options"),
+            (m::ScreenRecorderBar_On, "On"),
+            (m::ScreenRecorderBar_Off, "Off"),
+        ] {
+            assert_eq!(tr(key), text);
+        }
+    }
+
+    #[test]
+    fn the_bar_with_every_label_is_as_wide_as_inter_makes_it() {
+        english();
+        // A native video bar with labels and the highlighter: grip 24, then each button (icon 16, 2 x 10 padding, 2
+        // border, 2 x 3 margin, gap 6, label, gap 6, the wider of On and Off), the split arrows' 30, Close 34, frame 6.
+        // With the real widths it adds up to 1262 (Sofia's measure); the estimate is no narrower.
+        let widths = |size: f32, text: &str| INTER_WIDTHS.iter().find(|w| w.0 == text && w.1 == size).unwrap().2.ceil();
+        let on_off = widths(11.0, "On").max(widths(11.0, "Off"));
+        let button = |label: &str, state: bool, split: bool| {
+            44.0 + 6.0 + widths(13.0, label) + if state { 6.0 + on_off } else { 0.0 } + if split { ARROW_MIN_WIDTH } else { 0.0 }
+        };
+        let real = GRIP_WIDTH
+            + button("Record", false, false)
+            + button("Start delay", true, true)
+            + button("System audio", true, true)
+            + button("Microphone", true, true)
+            + button("Camera", true, true)
+            + button("Cursor", true, false)
+            + button("Mouse highlighter", true, true)
+            + button("Options", false, false)
+            + 34.0
+            + CARD_FRAME;
+        assert!(real > 1236.5, "{real}");
+        assert!(estimated_bar_width(true, false, true, true, &estimate()) >= real);
+    }
+
+    #[test]
+    fn the_measured_width_is_used_and_rounded_up_and_the_estimate_stands_in_without_a_font() {
+        let measured = TextMeter { measure: Some(Box::new(|text, size| text.chars().count() as f32 * size / 2.0 + 0.2)) };
+        assert_eq!(measured.width("Record", 13.0), 6.0 * 6.5 + 1.0);
+        assert_eq!(measured.width("", 13.0), 0.0);
+        // A measure with no answer (no font) is the estimate, rounded up.
+        let none = TextMeter { measure: Some(Box::new(|_, _| 0.0)) };
+        assert_eq!(none.width("Record", 13.0), estimated_text_width("Record", 13.0).ceil());
+        assert_eq!(estimate().width("Record", 13.0), 48.0);
+        // The estimated bar is wider than a bar of measured widths that are all narrower.
+        english();
+        let narrow = TextMeter { measure: Some(Box::new(|_, _| 10.0)) };
+        assert!(estimated_bar_width(true, false, true, true, &narrow) < estimated_bar_width(true, false, true, true, &estimate()));
+        // Without labels no text is measured: a measure that fails the test if it is called.
+        let never = TextMeter { measure: Some(Box::new(|text, _| panic!("measured {text}"))) };
+        assert_eq!(estimated_bar_width(true, false, false, false, &never), 492.0);
+    }
+
+    #[test]
+    fn only_full_width_characters_count_a_full_em() {
+        assert_eq!(estimated_text_width("Record", 13.0), 6.0 * 8.0);
+        // Accented Latin, Cyrillic and Greek are as wide as ASCII.
+        assert_eq!(estimated_text_width("Enregistrer é à ü", 13.0), 17.0 * 8.0);
+        assert_eq!(estimated_text_width("Запись Εγγραφή", 13.0), 14.0 * 8.0);
+        // CJK, Hangul and full-width forms are 1 em: 13 px at 13 px (Noto Sans CJK gives 13.0 for an ideograph).
+        assert_eq!(estimated_text_width("録画", 13.0), 26.0);
+        assert_eq!(estimated_text_width("녹화", 13.0), 26.0);
+        assert_eq!(estimated_text_width("录制", 13.0), 26.0);
+        assert_eq!(estimated_text_width("ＯＮ", 11.0), 22.0);
+    }
+
+    fn all_bar_cases() -> Vec<(bool, bool, bool, bool)> {
+        let mut cases = Vec::new();
+        for (native, gif) in [(true, false), (true, true), (false, false)] {
+            for show_labels in [false, true] {
+                for highlighter in [false, true] {
+                    cases.push((native, gif, show_labels, highlighter));
+                }
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn the_bar_is_wide_enough_for_the_controls_it_shows() {
+        english();
+        // #1554: a native video bar without labels or the highlighter (macOS) opened at 440 px; its controls add up to
+        // more: grip 24, Record 44, Start delay 74, three sources 222, Cursor 44, Options 44, Close 34, frame 6.
+        assert_eq!(estimated_bar_width(true, false, false, false, &estimate()), 492.0);
+        assert!(estimated_bar_width(true, false, false, false, &estimate()) > 440.0);
+        // Never narrower than the widths it opened at before (Windows).
+        for (native, gif, labels, highlighter, before) in [
+            (true, false, false, true, 500.0),
+            (true, true, false, true, 380.0),
+            (false, false, false, true, 320.0),
+            (true, false, true, true, 860.0),
+            (true, true, true, true, 640.0),
+            (false, false, true, true, 540.0),
+            (true, false, true, false, 740.0),
+            (true, true, true, false, 580.0),
+            (false, false, true, false, 500.0),
+            (true, false, false, false, 440.0),
+            (true, true, false, false, 320.0),
+            (false, false, false, false, 270.0),
+        ] {
+            assert!(estimated_bar_width(native, gif, labels, highlighter, &estimate()) >= before, "{native} {gif} {labels} {highlighter}");
+        }
+    }
+
+    #[test]
+    fn each_control_makes_the_bar_wider() {
+        english();
+        for (native, gif, show_labels, _) in all_bar_cases() {
+            // The highlighter, labels, and more sources each add width.
+            assert!(estimated_bar_width(native, gif, show_labels, false, &estimate()) < estimated_bar_width(native, gif, show_labels, true, &estimate()));
+        }
+        for (native, gif, highlighter) in [(true, false, false), (true, true, false), (false, false, true), (true, false, true)] {
+            assert!(estimated_bar_width(native, gif, false, highlighter, &estimate()) < estimated_bar_width(native, gif, true, highlighter, &estimate()));
+        }
+        assert!(estimated_bar_width(true, true, false, false, &estimate()) < estimated_bar_width(true, false, false, false, &estimate()));
+        assert!(estimated_bar_width(false, false, false, false, &estimate()) < estimated_bar_width(true, true, false, false, &estimate()));
     }
 }
