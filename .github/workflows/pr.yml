@@ -1,6 +1,7 @@
 name: Build ShareX (legacy C#, PR)
 
-# The C# Avalonia app in legacy/, kept as the reference. Run by hand only (AGENTS.md: legacy/ is not built by CI).
+# The C# Avalonia app, kept as the reference: legacy/ at the commit in scripts/legacy.rev, fetched by
+# scripts/fetch-legacy.sh (the repository does not track it). Run by hand only (AGENTS.md: legacy/ is not built by CI).
 # The Rust build and tests are in rust.yml.
 on:
   workflow_dispatch:
@@ -40,6 +41,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Fetch the C# app into legacy/
+        working-directory: .
+        shell: bash
+        run: bash scripts/fetch-legacy.sh
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v5

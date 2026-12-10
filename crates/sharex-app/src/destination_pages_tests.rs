@@ -45,7 +45,9 @@ fn the_navigation_has_the_four_groups_and_48_pages_in_the_csharp_order() {
 /// `DestinationSettingsViewModel.Categories`, read from the C# file: every page's id, title and prefix, in order.
 #[test]
 fn the_pages_match_the_csharp_view_model() {
-    let source = include_str!("../../../legacy/ShareX.UploadersLib/Presentation/DestinationSettings/DestinationSettingsViewModel.cs");
+    let Some(source) = crate::legacy_source::read("ShareX.UploadersLib/Presentation/DestinationSettings/DestinationSettingsViewModel.cs") else {
+        return;
+    };
     let mut csharp = Vec::new();
     for call in source.split("Page(\"").skip(1) {
         let quoted: Vec<&str> = call.split('"').step_by(2).take(3).collect();
@@ -68,7 +70,7 @@ fn the_pages_match_the_csharp_view_model() {
 /// The properties of `UploadersConfig.cs`, in declaration order.
 #[test]
 fn the_property_list_matches_uploaders_config_cs() {
-    let source = include_str!("../../../legacy/ShareX.UploadersLib/UploadersConfig.cs");
+    let Some(source) = crate::legacy_source::read("ShareX.UploadersLib/UploadersConfig.cs") else { return };
     let mut csharp = Vec::new();
     for line in source.lines().map(str::trim).filter(|l| l.starts_with("public ") && l.contains("{ get;")) {
         let before = line.split('{').next().unwrap().trim();

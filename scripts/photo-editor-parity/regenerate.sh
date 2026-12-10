@@ -21,6 +21,8 @@
 # a machine with fonts-dejavu, fonts-liberation, fonts-urw-base35, fonts-ubuntu and fonts-noto-color-emoji.
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+# The C# app is not tracked; put it at legacy/ (scripts/legacy.rev) if it is not there yet.
+bash "$ROOT/scripts/fetch-legacy.sh"
 if [ "${1:-}" = linux-glyphs ]; then
     OUT="$ROOT/target/photo-editor-ref/linux"
     mkdir -p "$OUT"

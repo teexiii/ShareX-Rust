@@ -5,12 +5,15 @@ Usage: legacy-assets.py [--check]
 
 The build reads none of these from legacy/: translations (the RESX catalogs), the OCR models, sounds, the logo, the
 emoji catalog, the name parser's word lists, the Directory Indexer's style sheet and two licences each have a copy in
-the crate or folder that uses them. Merging upstream ShareX into legacy/ updates only legacy/, so run this afterwards
-and commit what it copied. Without arguments it makes every copy match legacy/ (new files are added, files gone from
-legacy/ are removed). With --check it changes nothing and exits 1 when a copy differs; CI runs that.
+the crate or folder that uses them. The repository does not track legacy/: scripts/fetch-legacy.sh puts the C# app
+there from the commit in scripts/legacy.rev. After moving that commit to a newer C# app, fetch it, run this and commit
+what it copied. Without arguments it makes every copy match legacy/ (new files are added, files gone from legacy/ are
+removed). With --check it changes nothing and exits 1 when a copy differs; CI runs that. Without legacy/ it has
+nothing to compare and exits 0, or 1 when SHAREX_REQUIRE_LEGACY is set (CI).
 """
 
 import filecmp
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -75,8 +78,8 @@ def main() -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     if not LEGACY.is_dir():
-        print("legacy-assets: no legacy/ folder, nothing to compare")
-        return 0
+        print("legacy-assets: no legacy/ folder, nothing to compare (run scripts/fetch-legacy.sh)")
+        return 1 if os.environ.get("SHAREX_REQUIRE_LEGACY") else 0
     copies, stale = pairs()
     differ = []
     for src, dst in copies:
