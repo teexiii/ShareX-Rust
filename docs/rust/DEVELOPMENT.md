@@ -143,9 +143,11 @@ old checkout. `cargo clean -p <crate>` fixes it.
 
 ## Comparing with Avalonia ShareX
 
-The C# solution (now in `legacy/`) builds with the .NET SDK and is the visual reference:
+The C# solution builds with the .NET SDK and is the visual reference. The repository does not track it; fetch it into
+`legacy/` first (git-ignored, the commit in `scripts/legacy.rev`, [LEGACY-DRIFT.md](LEGACY-DRIFT.md)):
 
 ```sh
+scripts/fetch-legacy.sh
 dotnet build legacy/ShareX.ImageEditor.App/ShareX.ImageEditor.App.csproj -c Release   # standalone editor
 dotnet build legacy/ShareX/ShareX.csproj -c Release                                    # full app; run with -portable -multi
 ```
