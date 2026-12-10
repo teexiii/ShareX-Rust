@@ -77,8 +77,9 @@ def main() -> int:
     if sys.argv[1:] not in ([], ["--check"]):
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    if not LEGACY.is_dir():
-        print("legacy-assets: no legacy/ folder, nothing to compare (run scripts/fetch-legacy.sh)")
+    # A legacy/ with only the C# build output (left by a branch switch) has nothing to compare either.
+    if not (LEGACY / "ShareX.sln").is_file():
+        print("legacy-assets: no C# app in legacy/, nothing to compare (run scripts/fetch-legacy.sh)")
         return 1 if os.environ.get("SHAREX_REQUIRE_LEGACY") else 0
     copies, stale = pairs()
     differ = []
