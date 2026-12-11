@@ -2328,6 +2328,18 @@ mod tests {
             assert!(can_execute(a, &saved), "{a:?}");
         }
         assert!(!saved.has_image_in_memory());
+        // A saved image also offers copying its file path, next to copying the image.
+        let actions: Vec<_> = saved.visible_buttons().iter().map(|b| b.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                ToastClickAction::CopyImageToClipboard,
+                ToastClickAction::CopyFilePath,
+                ToastClickAction::AnnotateImage,
+                ToastClickAction::PinToScreen,
+                ToastClickAction::Upload,
+            ]
+        );
 
         // A text file: no image actions.
         let mut text = config();

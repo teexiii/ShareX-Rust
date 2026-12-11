@@ -438,6 +438,8 @@ impl NotificationActionButton {
     pub fn defaults() -> Vec<Self> {
         [
             ToastClickAction::CopyImageToClipboard,
+            // Copies the saved file's path; hidden when the capture was not saved to a file.
+            ToastClickAction::CopyFilePath,
             ToastClickAction::AnnotateImage,
             ToastClickAction::PinToScreen,
             ToastClickAction::Upload,
