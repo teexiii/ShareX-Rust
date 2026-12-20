@@ -10,6 +10,7 @@
 #                exception. Fix the struct and remove the entry.
 
 [rust-only]
+ApplicationConfig.ShowTaskBar # Rust only (D282): whether the bar with the search, filters and view buttons shows above the tasks
 HistorySettings.HistoryListHeight # Rust only (D246): the list's height when History shows the preview below it
 HistorySettings.PreviewBelowList # Rust only (D246): History shows the preview below the list instead of beside it
 RegionCaptureOptions.ShowFPS # ShareX 21 key the Avalonia app dropped; Region Capture frame rate display (D055)
@@ -50,3 +51,5 @@ CustomUploaderItem.DeletionURL # Modelled; written only when the loaded JSON had
 CustomUploaderItem.ErrorMessage # Modelled; written only when the loaded JSON had it (WirePresence)
 CustomUploaderItem.FileFormName # Modelled; written only when the loaded JSON had it (WirePresence)
 CustomUploaderItem.ThumbnailURL # Modelled; written only when the loaded JSON had it (WirePresence)
+UploadersConfig.PhotobucketAccountInfo # Photobucket is removed (D093): its old API is gone and there is no public one; kept through `other`
+UploadersConfig.PhotobucketOAuthInfo # Photobucket is removed (D093): its old API is gone and there is no public one; kept through `other`

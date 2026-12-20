@@ -7,6 +7,7 @@ use crate::ftp::{FtpAccount, FtpProtocol};
 use crate::http::Job;
 use crate::result::UploadResult;
 use sharex_core::name_parser::NameParserType;
+use sharex_l10n::{tr, uploaders as s};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -45,6 +46,19 @@ pub struct ConnectionTest {
     pub ok: bool,
     pub message: String,
     pub host_key: Option<HostKeyInfo>,
+}
+
+impl ConnectionTest {
+    /// A test that connected and logged in: "Connected to {host} over {protocol}." The settings page adds the SSH host
+    /// key's status, translated, from `host_key`.
+    pub(crate) fn connected(host: &str, protocol: &str, host_key: Option<HostKeyInfo>) -> Self {
+        ConnectionTest { ok: true, message: tr(s::RemoteTransfer_Connected).replace("{0}", host).replace("{1}", protocol), host_key }
+    }
+
+    /// A test the user cancelled.
+    pub(crate) fn cancelled() -> Self {
+        ConnectionTest { ok: false, message: tr(sharex_l10n::tools::VideoTrimmer_Cancelled).to_string(), host_key: None }
+    }
 }
 
 /// An FTP, FTPS or SFTP account that can upload a file and be tested. The settings UI and the upload task call this
@@ -113,14 +127,14 @@ pub(crate) fn failure(account: &FtpAccount, message: &str) -> UploadResult {
 pub(crate) fn check_account(account: &FtpAccount) -> Result<(), String> {
     let host = account.host();
     if host.trim().is_empty() {
-        return Err("The host is empty.".into());
+        return Err(tr(s::RemoteTransfer_Host_empty).into());
     }
     if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("The host must not contain spaces.".into());
+        return Err(tr(s::RemoteTransfer_Host_spaces).into());
     }
-    for (what, value) in [("password", &account.password), ("key passphrase", &account.passphrase)] {
+    for (message, value) in [(s::RemoteTransfer_Saved_password_encrypted, &account.password), (s::RemoteTransfer_Saved_passphrase_encrypted, &account.passphrase)] {
         if value.as_deref().is_some_and(crate::legacy_secrets::is_protected) {
-            return Err(format!("The saved {what} was stored encrypted by ShareX and cannot be read here. Enter the {what} again in the account's settings."));
+            return Err(tr(message).into());
         }
     }
     Ok(())

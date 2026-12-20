@@ -4,7 +4,8 @@
 use crate::config::{AccountType, UploadersConfig};
 use crate::instance_secrets::try_apply_instance_to_config_with_secrets;
 use crate::oauth::secrets::SecretStore;
-use crate::routes::{FileTypeRouteTable, RouteTarget};
+use crate::routes::{FileTypeRouteTable, RouteTarget, fill};
+use sharex_l10n::uploaders as s;
 
 fn validate_custom_index(config: &UploadersConfig, index: usize, name: &str) -> Result<(), String> {
     match config.custom_uploaders_list.get(index) {
@@ -53,7 +54,6 @@ pub fn validate_uploader_config(uploader: &str, config: &UploadersConfig) -> Res
         "GoogleCloudStorage" => authorized2(&c.google_cloud_storage_oauth2_info) && !blank(&c.google_cloud_storage_bucket),
         "Imgur" => c.imgur_account_type == AccountType::Anonymous || authorized2(&c.imgur_oauth2_info),
         "Flickr" => authorized1(&c.flickr_oauth_info),
-        "Photobucket" => return Err(crate::image_hosts::PHOTOBUCKET_UNAVAILABLE.to_string()),
         "ImageShack" => {
             let s = &c.image_shack_settings;
             !opt_blank(&s.auth_token) || (!opt_blank(&s.username) && !opt_blank(&s.password))
@@ -101,44 +101,12 @@ pub fn validate_target_config(
         RouteTarget::BuiltIn(svc) => validate_uploader_config(svc.identifier(), config),
         RouteTarget::CustomUploader { name, index, .. } => validate_custom_index(config, *index, name),
         RouteTarget::Instance { id, name, uploader } => {
-            let inst = routes.instance_by_id(id).ok_or_else(|| format!("Destination instance '{name}' ({id}) was removed."))?;
+            let inst = routes.instance_by_id(id).ok_or_else(|| fill(s::DestinationInstance_Removed, &[name, id]))?;
             let (applied, custom_idx) = try_apply_instance_to_config_with_secrets(config, inst, secret_store)?;
             match custom_idx {
                 Some(idx) => validate_custom_index(&applied, idx, name),
-                None => validate_uploader_config(uploader, &applied).map_err(|e| format!("Destination instance '{name}': {e}")),
+                None => validate_uploader_config(uploader, &applied).map_err(|e| fill(s::DestinationInstance_Validation_prefix, &[name, &e])),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::image_hosts::PHOTOBUCKET_UNAVAILABLE;
-    use crate::oauth::{MemorySecretStore, OAuthInfo};
-
-    #[test]
-    fn photobucket_is_always_invalid_even_with_legacy_oauth_tokens() {
-        let cfg = UploadersConfig {
-            photobucket_oauth_info: Some(OAuthInfo::with_user_token("ck", "cs", "ut", "us")),
-            ..UploadersConfig::default()
-        };
-        assert_eq!(
-            validate_uploader_config("Photobucket", &cfg),
-            Err(PHOTOBUCKET_UNAVAILABLE.to_string())
-        );
-
-        let store = MemorySecretStore::new();
-        let mut routes = FileTypeRouteTable::default();
-        let inst = routes
-            .add_instance_from_config("Legacy PB", "Photobucket", &cfg, None, Some(&store))
-            .unwrap();
-        let target = RouteTarget::Instance {
-            id: inst.id,
-            name: inst.name,
-            uploader: inst.uploader,
-        };
-        let err = validate_target_config(&cfg, &routes, Some(&store), &target).unwrap_err();
-        assert!(err.contains(PHOTOBUCKET_UNAVAILABLE), "{err}");
     }
 }

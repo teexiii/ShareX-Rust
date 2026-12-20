@@ -1,6 +1,5 @@
 //! The Free Transform tool (`Tools/TransformTools.cs`' `TransformTool`).
 
-use std::any::Any;
 use std::cell::Cell;
 
 use sharex_l10n::photo_editor as s;
@@ -51,10 +50,6 @@ fn corners(r: Rect) -> [Point; 4] {
 
 fn center(q: &[Point; 4]) -> Point {
     Point::new((q[0].x + q[1].x + q[2].x + q[3].x) / 4.0, (q[0].y + q[1].y + q[2].y + q[3].y) / 4.0)
-}
-
-fn screen_distance(a: ScreenPoint, b: ScreenPoint) -> f64 {
-    ((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).sqrt()
 }
 
 /// `Scale`: the quad scaled by dragging a corner or edge handle, along the quad's own axes.
@@ -316,13 +311,13 @@ impl TransformTool {
         let Some(view) = host.view() else { return -1 };
         let c = self.quad.map(|p| view.doc_to_screen(p));
         for (i, &corner) in c.iter().enumerate() {
-            if screen_distance(screen, corner) < 8.0 {
+            if ScreenPoint::distance(screen, corner) < 8.0 {
                 return i as i32;
             }
         }
         for i in 0..4 {
             let mid = ScreenPoint::new((c[i].x + c[(i + 1) % 4].x) / 2.0, (c[i].y + c[(i + 1) % 4].y) / 2.0);
-            if screen_distance(screen, mid) < 8.0 {
+            if ScreenPoint::distance(screen, mid) < 8.0 {
                 return 4 + i as i32;
             }
         }
@@ -579,10 +574,4 @@ impl Tool for TransformTool {
         }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }

@@ -1,0 +1,4400 @@
+//! Reactive application state owned by the NSH shell.
+
+use image::RgbaImage;
+use nsh_core::{
+    element::{ImageSrc, desktop},
+    file_dialog::{OpenDialog, SaveDialog},
+    prelude::*,
+};
+use sharex_annotate::EditorTool;
+use sharex_capture::{PixelRect, Screenshot};
+use sharex_core::{
+    AfterCaptureTasks, AfterUploadTasks, FileExistAction, HotkeyType, ImagePreviewLocation,
+    ImagePreviewVisibility, TaskStatus, TaskViewMode, ThumbnailTitleLocation,
+    ThumbnailViewClickAction,
+    destinations_menu::DestinationSectionKind,
+    drawing::DSize,
+    files::is_image_file,
+    settings::{
+        ApplicationConfig, HotkeySettings, HotkeysConfig, ImageCombinerOrientation, TaskSettings,
+    },
+};
+use sharex_history::HistoryItem;
+use sharex_l10n::{main as m, tr};
+use sharex_nsh_editor::EditorSession;
+use sharex_nsh_photo_editor::PhotoSession;
+use sharex_nsh_region::{RegionBackdrop, RegionOverlayOptions, RegionSelection};
+use sharex_nsh_ui::ShareXTheme;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::{
+    capture_service,
+    main_recent_tasks::{self, RecentTask},
+    main_tasks_view::TaskFilter,
+    tools_views::ActiveTool,
+    updater_service,
+};
+
+/// Captured RGBA pixels shared without copying between the overlay image and the color sampler.
+struct SharedRgba(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedRgba {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Active flyout panel anchored beside ShareX's left navigation panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlyoutPanel {
+    Capture,
+    Upload,
+    Workflows,
+    Tools,
+    AfterCaptureTasks,
+    AfterUploadTasks,
+    Destinations,
+    Debug,
+}
+
+/// Active expandable submenu inside the Capture flyout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureSubmenu {
+    Window,
+    Monitor,
+    Delay,
+}
+
+/// Active right-hand view in the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainView {
+    Tasks,
+    History,
+    ApplicationSettings,
+    TaskSettings,
+    HotkeySettings,
+    DestinationSettings,
+    CustomUploaderSettings,
+    Tools,
+    Stats,
+    Debug,
+}
+
+/// Kind of item dragged over the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropKind {
+    Files,
+    Text,
+}
+
+/// One captured or uploaded item shown in the Task List / Thumbnail Grid.
+#[derive(Clone)]
+pub struct CaptureEntry {
+    pub id: u64,
+    pub label: String,
+    pub dimensions: String,
+    pub status: String,
+    pub task_status: TaskStatus,
+    pub path: Option<String>,
+    pub url: Option<String>,
+    pub shortened_url: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub deletion_url: Option<String>,
+    pub thumbnail_file: Option<String>,
+    pub error: Option<String>,
+    pub host: String,
+    pub data_kind: sharex_uploaders::DataKind,
+    pub started: chrono::DateTime<chrono::Local>,
+    pub progress: Option<sharex_uploaders::Progress>,
+    pub upload_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub downloading: bool,
+    pub upload_result: Option<sharex_uploaders::UploadResult>,
+    pub image_preview: Option<(ImageSrc, u32, u32)>,
+}
+
+impl PartialEq for CaptureEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.label == other.label
+            && self.dimensions == other.dimensions
+            && self.status == other.status
+            && self.task_status == other.task_status
+            && self.path == other.path
+            && self.url == other.url
+            && self.shortened_url == other.shortened_url
+            && self.thumbnail_url == other.thumbnail_url
+            && self.deletion_url == other.deletion_url
+            && self.thumbnail_file == other.thumbnail_file
+            && self.error == other.error
+            && self.host == other.host
+            && self.started == other.started
+            && self.downloading == other.downloading
+            && self.image_preview.is_some() == other.image_preview.is_some()
+    }
+}
+
+/// Pending `.sxcu` custom uploader import awaiting user confirmation (`TaskHelpers.ImportCustomUploader`).
+#[derive(Clone, Debug)]
+pub struct SxcuImportPending {
+    pub path: PathBuf,
+    pub item: sharex_uploaders::CustomUploaderItem,
+    pub label: String,
+    pub destinations: Option<String>,
+}
+
+impl PartialEq for SxcuImportPending {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.label == other.label && self.destinations == other.destinations
+    }
+}
+
+/// Strip control and bidirectional override characters from a host name before displaying it.
+fn sanitize_sxcu_host(url: &str) -> String {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let is_hidden = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    };
+    host.chars()
+        .filter(|&c| !is_hidden(c))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Display label for `.sxcu` import confirmation: `Name (host)` when host adds clarity.
+pub fn custom_uploader_import_label(item: &sharex_uploaders::CustomUploaderItem) -> String {
+    let name = item.display_name();
+    let host = sanitize_sxcu_host(&item.request_url);
+    if item.name.is_empty() || host.is_empty() || name.eq_ignore_ascii_case(&host) {
+        name
+    } else {
+        format!("{name} ({host})")
+    }
+}
+
+/// Slash-joined list of destination types for a custom uploader (`images/texts/files/urls`).
+pub fn custom_uploader_destinations_text(
+    dest: sharex_uploaders::custom::CustomUploaderDestinationType,
+) -> Option<String> {
+    use sharex_uploaders::custom::CustomUploaderDestinationType as D;
+    let mut list: Vec<&str> = Vec::new();
+    if dest.contains(D::ImageUploader) {
+        list.push("images");
+    }
+    if dest.contains(D::TextUploader) {
+        list.push("texts");
+    }
+    if dest.contains(D::FileUploader) {
+        list.push("files");
+    }
+    if dest.contains(D::URLShortener) || dest.contains(D::URLSharingService) {
+        list.push("urls");
+    }
+    (!list.is_empty()).then(|| list.join("/"))
+}
+
+pub(crate) fn is_sxcu_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("sxcu"))
+}
+
+/// Single owner of ShareX-Canary's UI state.
+#[derive(Clone, Copy)]
+pub struct AppStore {
+    pub theme: ShareXTheme,
+    pub active_flyout: Signal<Option<FlyoutPanel>>,
+    pub main_view: Signal<MainView>,
+    pub view_mode: Signal<TaskViewMode>,
+    pub entries: Signal<Vec<CaptureEntry>>,
+    pub history_items: Signal<Vec<HistoryItem>>,
+    pub history_load_error: Signal<Option<(String, String)>>,
+    pub history_image_mode: Signal<bool>,
+    pub history_settings: Signal<sharex_core::settings::HistorySettings>,
+    pub image_history_settings: Signal<sharex_core::settings::ImageHistorySettings>,
+    pub next_id: Signal<u64>,
+    pub selected_task_ids: Signal<Vec<u64>>,
+    pub selection_anchor: Signal<Option<u64>>,
+    pub task_search_query: Signal<String>,
+    pub task_filter: Signal<TaskFilter>,
+    pub show_task_bar: Signal<bool>,
+    pub show_columns: Signal<bool>,
+    pub task_list_column_widths: Signal<Vec<i32>>,
+    pub image_preview_visibility: Signal<ImagePreviewVisibility>,
+    pub image_preview_location: Signal<ImagePreviewLocation>,
+    pub image_preview_width: Signal<i32>,
+    pub image_preview_height: Signal<i32>,
+    pub thumbnail_size: Signal<DSize>,
+    pub thumbnail_title_location: Signal<ThumbnailTitleLocation>,
+    pub thumbnail_click_action: Signal<ThumbnailViewClickAction>,
+    pub binary_units: Signal<bool>,
+    pub drop_overlay_kind: Signal<Option<DropKind>>,
+    pub combine_drag_source: Signal<Option<u64>>,
+    pub combine_drag_target: Signal<Option<u64>>,
+    pub combine_drag_zone: Signal<Option<ImageCombinerOrientation>>,
+    pub always_on_top: Signal<bool>,
+    pub window_maximized: Signal<bool>,
+    pub start_screen_open: Signal<bool>,
+    pub delete_confirm_open: Signal<bool>,
+    pub delete_confirm_ids: Signal<Vec<u64>>,
+    pub delete_confirm_dont_remind: Signal<bool>,
+    pub delete_remote_confirm_open: Signal<bool>,
+    pub delete_remote_url: Signal<Option<String>>,
+    pub recent_tasks: Signal<Vec<RecentTask>>,
+    pub registered_hotkeys: Signal<Vec<usize>>,
+    pub failed_hotkeys: Signal<Vec<usize>>,
+    pub preview_decoded: Signal<Option<(u64, ImageSrc, u32, u32)>>,
+    pub after_capture: Signal<AfterCaptureTasks>,
+    pub after_upload: Signal<AfterUploadTasks>,
+    pub status_line: Signal<String>,
+    pub about_open: Signal<bool>,
+    pub region_open: Signal<bool>,
+    pub region_backdrop: Signal<Option<RegionBackdrop>>,
+    pub region_options: Signal<RegionOverlayOptions>,
+    pub region_select_callback: Stored<RefCell<Option<Box<dyn FnOnce(sharex_capture::PixelRect)>>>>,
+    pub latest_preview: Signal<Option<(ImageSrc, u32, u32)>>,
+    pub restart_fx_active: Signal<bool>,
+    pub(crate) restart_fx_state: Signal<crate::update_fx::UpdateBeamState>,
+    pub(crate) restart_fx_gen: Signal<u64>,
+    pub(crate) restart_fx_on_complete: Stored<RefCell<Option<Box<dyn FnOnce()>>>>,
+    pub pending_screenshot: Stored<Option<Screenshot>>,
+    pub latest_captured_image: Stored<RefCell<Option<RgbaImage>>>,
+    pub editor_open: Signal<bool>,
+    pub editor_session: Stored<RefCell<Option<EditorSession>>>,
+    pub editor_rendered: Signal<Option<(ImageSrc, u32, u32)>>,
+    pub editor_tool: Signal<EditorTool>,
+    pub photo_open: Signal<bool>,
+    pub photo_session: Stored<RefCell<Option<PhotoSession>>>,
+    pub photo_rendered: Signal<Option<(ImageSrc, u32, u32)>>,
+    pub photo_layers: Signal<Vec<(String, bool)>>,
+    pub active_tool: Signal<ActiveTool>,
+    pub hotkeys: Signal<Vec<HotkeySettings>>,
+    pub image_dest: Signal<String>,
+    pub text_dest: Signal<String>,
+    pub file_dest: Signal<String>,
+    pub shortener_dest: Signal<String>,
+    /// The image and text tasks' file destination, used when their destination is "FileUploader".
+    pub image_file_dest: Signal<String>,
+    pub text_file_dest: Signal<String>,
+    pub sharing_dest: Signal<String>,
+    /// The Destinations flyout's open category, like the GPUI app's submenus.
+    pub dest_section_open: Signal<Option<DestinationSectionKind>>,
+    /// `ApplicationConfig.WorkflowsOnlyShowEdited`.
+    pub workflows_only_edited: Signal<bool>,
+    pub disable_upload: Signal<bool>,
+    pub show_cursor: Signal<bool>,
+    pub screenshot_delay: Signal<f64>,
+    pub screenshot_delay_just_once: Signal<bool>,
+    pub selected_image_effect_preset: Signal<i32>,
+    pub image_effect_presets: Signal<Vec<String>>,
+    pub hidden_tools: Signal<Vec<String>>,
+    pub disable_hotkeys: Signal<bool>,
+    pub capture_submenu: Signal<Option<CaptureSubmenu>>,
+    pub after_capture_presets_open: Signal<bool>,
+    pub tools_editing: Signal<bool>,
+    pub last_region: Stored<RefCell<Option<PixelRect>>>,
+    pub pending_task: Stored<RefCell<Option<TaskSettings>>>,
+    pub editing_task: Stored<RefCell<Option<TaskSettings>>>,
+    pub update_status: Signal<String>,
+    pub update_dialog_open: Signal<bool>,
+    pub recording_exit_confirm_open: Signal<bool>,
+    pub csharp_takeover_modal: Signal<crate::csharp_takeover::TakeoverModal>,
+    pub sxcu_import_pending: Signal<Option<SxcuImportPending>>,
+    pub available_update: Stored<RefCell<Option<updater_service::Release>>>,
+    pub staged_update: Stored<RefCell<Option<updater_service::StagedUpdate>>>,
+    pub update_ready_version: Signal<Option<String>>,
+    pub flow: crate::flow_capture_upload::FlowHub,
+    pub quick: crate::flow_quick_actions::QuickHub,
+    pub tools: crate::tool_windows::ToolHub,
+    pub screen_record_setup: Signal<crate::screen_recording::SetupBarState>,
+    pub screen_record_window: Signal<crate::screen_recording::RecordWindowState>,
+    pub screen_record_backend: Stored<RefCell<Option<Box<dyn sharex_record::RecorderBackend>>>>,
+}
+
+impl AppStore {
+    pub fn with_history(load_db: bool) -> Self {
+        let mut initial = Vec::new();
+        let mut db_items = Vec::new();
+        let mut next = 1u64;
+        let (app_cfg, hk_cfg) = if load_db {
+            let dir = capture_service::history_db_path()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let app: ApplicationConfig =
+                sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None);
+            let hk: HotkeysConfig =
+                sharex_core::settings::load(&dir.join("HotkeysConfig.json"), None);
+            (app, hk)
+        } else {
+            (ApplicationConfig::default(), HotkeysConfig::default())
+        };
+        let recent_list = if load_db && app_cfg.recent_tasks_save {
+            main_recent_tasks::load_from_config(&app_cfg)
+        } else {
+            Vec::new()
+        };
+        if load_db && app_cfg.recent_tasks_save && app_cfg.recent_tasks_show_in_main_window && !recent_list.is_empty() {
+            for rt in recent_list.iter().rev() {
+                initial.push(rt.to_history_entry(next));
+                next += 1;
+            }
+        }
+        let mut history_load_error = None;
+        if load_db {
+            match capture_service::load_history_checked(200) {
+                Ok(items) => {
+                    db_items = items;
+                }
+                Err((path, err)) => {
+                    history_load_error =
+                        Some(sharex_nsh_history::history_read_error_notice(&path, &err));
+                }
+            }
+            if initial.is_empty() {
+                let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+                for item in &db_items {
+                    let kind = if item.kind.eq_ignore_ascii_case("Text") {
+                        sharex_uploaders::DataKind::Text
+                    } else if item.kind.eq_ignore_ascii_case("Image") {
+                        sharex_uploaders::DataKind::Image
+                    } else {
+                        sharex_uploaders::DataKind::File
+                    };
+                    initial.push(CaptureEntry {
+                        id: next,
+                        label: item.file_name.clone(),
+                        dimensions: item.kind.clone(),
+                        status: tr(m::TaskListView_History).to_owned(),
+                        task_status: TaskStatus::History,
+                        path: opt(&item.file_path),
+                        url: opt(&item.url),
+                        shortened_url: opt(&item.shortened_url),
+                        thumbnail_url: opt(&item.thumbnail_url),
+                        deletion_url: opt(&item.deletion_url),
+                        thumbnail_file: None,
+                        error: None,
+                        host: item.host.clone(),
+                        data_kind: kind,
+                        started: item
+                            .date_time
+                            .map(|d| d.with_timezone(&chrono::Local))
+                            .unwrap_or_else(chrono::Local::now),
+                        progress: None,
+                        upload_cancel: None,
+                        downloading: false,
+                        upload_result: None,
+                        image_preview: None,
+                    });
+                    next += 1;
+                }
+            }
+        }
+        let dt = &app_cfg.default_task_settings;
+        let quick = crate::flow_quick_actions::QuickHub::new();
+        if load_db
+            && !crate::store_settings::headless()
+            && app_cfg.show_icon_pack_prompt
+        {
+            quick.icon_pack_open.set(true);
+        }
+        Self {
+            theme: ShareXTheme::new(true),
+            active_flyout: signal(None),
+            main_view: signal(MainView::Tasks),
+            view_mode: signal(app_cfg.task_view_mode),
+            entries: signal(initial),
+            history_items: signal(db_items),
+            history_load_error: signal(history_load_error),
+            history_image_mode: signal(false),
+            history_settings: signal(app_cfg.history_settings.clone()),
+            image_history_settings: signal(app_cfg.image_history_settings.clone()),
+            next_id: signal(next),
+            selected_task_ids: signal(Vec::new()),
+            selection_anchor: signal(None),
+            task_search_query: signal(String::new()),
+            task_filter: signal(TaskFilter::All),
+            show_task_bar: signal(app_cfg.show_task_bar),
+            show_columns: signal(app_cfg.show_columns),
+            task_list_column_widths: signal(app_cfg.task_list_view_column_widths.clone()),
+            image_preview_visibility: signal(app_cfg.image_preview),
+            image_preview_location: signal(app_cfg.image_preview_location),
+            image_preview_width: signal(app_cfg.image_preview_width),
+            image_preview_height: signal(app_cfg.image_preview_height),
+            thumbnail_size: signal(app_cfg.thumbnail_size),
+            thumbnail_title_location: signal(app_cfg.thumbnail_title_location),
+            thumbnail_click_action: signal(app_cfg.thumbnail_click_action),
+            binary_units: signal(app_cfg.binary_units),
+            drop_overlay_kind: signal(None),
+            combine_drag_source: signal(None),
+            combine_drag_target: signal(None),
+            combine_drag_zone: signal(None),
+            always_on_top: signal(false),
+            window_maximized: signal(false),
+            start_screen_open: signal(load_db && app_cfg.show_start_screen),
+            delete_confirm_open: signal(false),
+            delete_confirm_ids: signal(Vec::new()),
+            delete_confirm_dont_remind: signal(false),
+            delete_remote_confirm_open: signal(false),
+            delete_remote_url: signal(None),
+            recent_tasks: signal(recent_list),
+            registered_hotkeys: signal(Vec::new()),
+            failed_hotkeys: signal(Vec::new()),
+            preview_decoded: signal(None),
+            after_capture: signal(dt.after_capture_job),
+            after_upload: signal(dt.after_upload_job),
+            status_line: signal(tr(m::AutoCaptureWindow_Ready).to_owned()),
+            about_open: signal(false),
+            region_open: signal(false),
+            region_backdrop: signal(None),
+            region_options: signal(RegionOverlayOptions::default()),
+            region_select_callback: stored(RefCell::new(None)),
+            latest_preview: signal(None),
+            restart_fx_active: signal(false),
+            restart_fx_state: signal(crate::update_fx::UpdateBeamState::default()),
+            restart_fx_gen: signal(0),
+            restart_fx_on_complete: stored(RefCell::new(None)),
+            pending_screenshot: stored(None),
+            latest_captured_image: stored(RefCell::new(None)),
+            editor_open: signal(false),
+            editor_session: stored(RefCell::new(None)),
+            editor_rendered: signal(None),
+            editor_tool: signal(EditorTool::Rectangle),
+            photo_open: signal(false),
+            photo_session: stored(RefCell::new(None)),
+            photo_rendered: signal(None),
+            photo_layers: signal(Vec::new()),
+            active_tool: signal(ActiveTool::QrCode),
+            hotkeys: signal(hk_cfg.hotkeys),
+            image_dest: signal(dt.image_destination.clone()),
+            text_dest: signal(dt.text_destination.clone()),
+            file_dest: signal(dt.file_destination.clone()),
+            shortener_dest: signal(dt.url_shortener_destination.clone()),
+            image_file_dest: signal(dt.image_file_destination.clone()),
+            text_file_dest: signal(dt.text_file_destination.clone()),
+            sharing_dest: signal(dt.url_sharing_service_destination.clone()),
+            dest_section_open: signal(None),
+            workflows_only_edited: signal(app_cfg.workflows_only_show_edited),
+            disable_upload: signal(app_cfg.disable_upload),
+            show_cursor: signal(dt.capture().show_cursor),
+            screenshot_delay: signal(dt.capture().screenshot_delay),
+            screenshot_delay_just_once: signal(app_cfg.screenshot_delay_just_once),
+            selected_image_effect_preset: signal(dt.image().selected_image_effect_preset),
+            image_effect_presets: signal(
+                dt.image()
+                    .image_effect_presets
+                    .iter()
+                    .map(|p| p.display_name().to_string())
+                    .collect(),
+            ),
+            hidden_tools: signal(app_cfg.hidden_tools),
+            disable_hotkeys: signal(app_cfg.disable_hotkeys),
+            capture_submenu: signal(None),
+            after_capture_presets_open: signal(false),
+            tools_editing: signal(false),
+            last_region: stored(RefCell::new(None)),
+            pending_task: stored(RefCell::new(None)),
+            editing_task: stored(RefCell::new(None)),
+            update_status: signal(tr(m::AboutWindow_UpToDate).to_owned()),
+            update_dialog_open: signal(false),
+            recording_exit_confirm_open: signal(false),
+            csharp_takeover_modal: signal(crate::csharp_takeover::TakeoverModal::Closed),
+            sxcu_import_pending: signal(None),
+            available_update: stored(RefCell::new(None)),
+            staged_update: stored(RefCell::new(None)),
+            update_ready_version: signal(None),
+            flow: crate::flow_capture_upload::FlowHub::new(),
+            quick,
+            tools: crate::tool_windows::ToolHub::new(),
+            screen_record_setup: signal(crate::screen_recording::SetupBarState::default()),
+            screen_record_window: signal(crate::screen_recording::RecordWindowState::default()),
+            screen_record_backend: stored(RefCell::new(None)),
+        }
+    }
+
+    pub fn toggle_flyout(&self, panel: FlyoutPanel) {
+        self.capture_submenu.set(None);
+        self.after_capture_presets_open.set(false);
+        self.tools_editing.set(false);
+        if self.active_flyout.get_untracked() == Some(panel) {
+            self.active_flyout.set(None);
+        } else {
+            self.active_flyout.set(Some(panel));
+        }
+    }
+
+    pub fn open_view(&self, view: MainView) {
+        self.active_flyout.set(None);
+        self.capture_submenu.set(None);
+        self.after_capture_presets_open.set(false);
+        self.tools_editing.set(false);
+        self.main_view.set(view);
+    }
+
+    pub fn toggle_show_cursor(&self) {
+        self.show_cursor.update(|v| *v = !*v);
+        self.persist_config();
+    }
+
+    pub fn set_screenshot_delay(&self, delay: f64) {
+        self.screenshot_delay.set(delay);
+        self.persist_config();
+    }
+
+    pub fn toggle_screenshot_delay_just_once(&self) {
+        self.screenshot_delay_just_once.update(|v| *v = !*v);
+        self.persist_config();
+    }
+
+    pub fn select_image_effect_preset(&self, index: i32) {
+        self.selected_image_effect_preset.set(index);
+        self.persist_config();
+    }
+
+    pub fn is_tool_visible(&self, id: &str) -> bool {
+        self.hidden_tools.with(|list| !list.iter().any(|h| h == id))
+    }
+
+    pub fn toggle_tool_visibility(&self, id: &str) {
+        self.hidden_tools.update(|list| {
+            if let Some(pos) = list.iter().position(|h| h == id) {
+                list.remove(pos);
+            } else {
+                list.push(id.to_owned());
+            }
+        });
+        self.persist_config();
+    }
+
+    pub fn toggle_after_capture(&self, flag: AfterCaptureTasks) {
+        let mut current = self.after_capture.get_untracked();
+        current.toggle(flag);
+        self.after_capture.set(current);
+        self.persist_config();
+    }
+
+    pub fn toggle_after_upload(&self, flag: AfterUploadTasks) {
+        let mut current = self.after_upload.get_untracked();
+        current.toggle(flag);
+        self.after_upload.set(current);
+        self.persist_config();
+    }
+
+    pub fn persist_config(&self) {
+        if crate::store_settings::headless() {
+            return;
+        }
+        if let Some(dir) = capture_service::history_db_path().parent() {
+            let _ = std::fs::create_dir_all(dir);
+            let path = dir.join("ApplicationConfig.json");
+            let mut cfg: ApplicationConfig = sharex_core::settings::load(&path, None);
+            cfg.default_task_settings.after_capture_job = self.after_capture.get_untracked();
+            cfg.default_task_settings.after_upload_job = self.after_upload.get_untracked();
+            cfg.default_task_settings.image_destination = self.image_dest.get_untracked();
+            cfg.default_task_settings.text_destination = self.text_dest.get_untracked();
+            cfg.default_task_settings.file_destination = self.file_dest.get_untracked();
+            cfg.default_task_settings.url_shortener_destination = self.shortener_dest.get_untracked();
+            cfg.default_task_settings.image_file_destination = self.image_file_dest.get_untracked();
+            cfg.default_task_settings.text_file_destination = self.text_file_dest.get_untracked();
+            cfg.default_task_settings.url_sharing_service_destination = self.sharing_dest.get_untracked();
+            let capture = cfg.default_task_settings.capture_settings.get_or_insert_with(Default::default);
+            capture.show_cursor = self.show_cursor.get_untracked();
+            capture.screenshot_delay = self.screenshot_delay.get_untracked();
+            cfg.default_task_settings
+                .image_settings
+                .get_or_insert_with(Default::default)
+                .selected_image_effect_preset = self.selected_image_effect_preset.get_untracked();
+            cfg.screenshot_delay_just_once = self.screenshot_delay_just_once.get_untracked();
+            cfg.hidden_tools = self.hidden_tools.get_untracked();
+            let _ = sharex_core::settings::save(&cfg, &path, None);
+        }
+    }
+
+    /// The default task's destinations, for `sharex_core::destinations_menu::destinations_menu_model`.
+    /// Reads every destination signal, so a view built from it follows each pick.
+    pub fn destination_task(&self) -> TaskSettings {
+        TaskSettings {
+            image_destination: self.image_dest.get(),
+            image_file_destination: self.image_file_dest.get(),
+            text_destination: self.text_dest.get(),
+            text_file_destination: self.text_file_dest.get(),
+            file_destination: self.file_dest.get(),
+            url_shortener_destination: self.shortener_dest.get(),
+            url_sharing_service_destination: self.sharing_dest.get(),
+            ..TaskSettings::default()
+        }
+    }
+
+    /// `destination_task` without tracking: for building a view once.
+    pub fn destination_task_untracked(&self) -> TaskSettings {
+        untracked(|| self.destination_task())
+    }
+
+    /// Picks `value` (the enum name, "AmazonS3") in `kind`. `file_child` is a file destination picked under the
+    /// image or text category's "FileUploader" entry: the category switches to "FileUploader" and its file
+    /// destination to `value`, as in the GPUI menu.
+    pub fn pick_destination(&self, kind: DestinationSectionKind, value: &str, file_child: bool) {
+        let value = value.to_owned();
+        match (kind, file_child) {
+            (DestinationSectionKind::Image, true) => {
+                self.image_dest.set("FileUploader".to_owned());
+                self.image_file_dest.set(value);
+            }
+            (DestinationSectionKind::Text, true) => {
+                self.text_dest.set("FileUploader".to_owned());
+                self.text_file_dest.set(value);
+            }
+            (DestinationSectionKind::Image, false) => self.image_dest.set(value),
+            (DestinationSectionKind::Text, false) => self.text_dest.set(value),
+            (DestinationSectionKind::File, _) => self.file_dest.set(value),
+            (DestinationSectionKind::UrlShortener, _) => self.shortener_dest.set(value),
+            (DestinationSectionKind::UrlSharing, _) => self.sharing_dest.set(value),
+        }
+        self.persist_config();
+    }
+
+    /// Current default `TaskSettings` reflecting both saved config and reactive store signals.
+    pub fn default_task_settings(&self) -> TaskSettings {
+        let mut t = crate::store_settings::load_app_config().default_task_settings;
+        t.after_capture_job = self.after_capture.get_untracked();
+        t.after_upload_job = self.after_upload.get_untracked();
+        t.image_destination = self.image_dest.get_untracked();
+        t.image_file_destination = self.image_file_dest.get_untracked();
+        t.text_destination = self.text_dest.get_untracked();
+        t.text_file_destination = self.text_file_dest.get_untracked();
+        t.file_destination = self.file_dest.get_untracked();
+        t.url_shortener_destination = self.shortener_dest.get_untracked();
+        t.url_sharing_service_destination = self.sharing_dest.get_untracked();
+        let capture = t.capture_settings.get_or_insert_with(Default::default);
+        capture.show_cursor = self.show_cursor.get_untracked();
+        capture.screenshot_delay = self.screenshot_delay.get_untracked();
+        t.image_settings
+            .get_or_insert_with(Default::default)
+            .selected_image_effect_preset = self.selected_image_effect_preset.get_untracked();
+        t
+    }
+
+    /// Resolves a hotkey/workflow `TaskSettings` against [`Self::default_task_settings`].
+    pub fn resolve_task_settings(&self, job: HotkeyType, task: Option<TaskSettings>) -> TaskSettings {
+        match task {
+            Some(t) => t.resolved(&self.default_task_settings()),
+            None => {
+                let mut t = self.default_task_settings();
+                t.job = job;
+                t
+            }
+        }
+    }
+
+    /// Runs the workflow at `index` of the hotkey list (Workflows menu, Hotkey settings "Run")
+    /// with its own resolved `TaskSettings`.
+    pub fn run_workflow(&self, index: usize) {
+        self.active_flyout.set(None);
+        if let Some(h) = self.hotkeys.with_untracked(|v| v.get(index).cloned()) {
+            self.run_hotkey_job_with_settings(h.task_settings.job, Some(h.task_settings));
+        }
+    }
+
+    /// Runs `job` with the default task settings.
+    #[allow(dead_code)]
+    pub fn run_hotkey_job(&self, job: HotkeyType) {
+        self.run_hotkey_job_with_settings(job, None);
+    }
+
+    /// Runs `job` with optional per-hotkey `task` settings (`TaskHelpers.ExecuteJob`).
+    pub fn run_hotkey_job_with_settings(&self, job: HotkeyType, task: Option<TaskSettings>) {
+        self.active_flyout.set(None);
+        let resolved = self.resolve_task_settings(job, task);
+        match job {
+            HotkeyType::None => {}
+            HotkeyType::PrintScreen => self.trigger_fullscreen_capture_with_task(resolved),
+            HotkeyType::ActiveWindow => self.capture_active_window_with_task(resolved),
+            HotkeyType::CustomWindow => self.capture_custom_window_with_task(resolved),
+            HotkeyType::ActiveMonitor => self.capture_active_monitor_with_task(resolved),
+            HotkeyType::RectangleRegion => self.open_region_capture_with_task(resolved),
+            HotkeyType::RectangleTransparent => {
+                self.open_transparent_region_capture_with_task(resolved);
+            }
+            HotkeyType::CustomRegion => self.capture_custom_region_with_task(resolved),
+            HotkeyType::LastRegion => self.capture_last_region_with_task(resolved),
+            HotkeyType::StopUploads => self.stop_all_uploads(),
+            HotkeyType::ToggleActionsToolbar => {
+                crate::flow_quick_actions::toggle_actions_toolbar(*self);
+            }
+            HotkeyType::PinToScreen => crate::flow_quick_actions::open_pin_startup(*self),
+            HotkeyType::PinToScreenFromScreen => {
+                let mut t = resolved;
+                t.after_capture_job = AfterCaptureTasks::PinToScreen;
+                self.open_region_capture_with_task(t);
+            }
+            HotkeyType::PinToScreenFromClipboard => {
+                crate::flow_quick_actions::pin_from_clipboard(*self);
+            }
+            HotkeyType::PinToScreenFromFile => crate::flow_quick_actions::pin_from_file_dialog(*self),
+            HotkeyType::PinToScreenCloseAll => {
+                self.quick.close_all_pins();
+                self.status_line.set("Closed pinned images.".to_owned());
+            }
+            HotkeyType::FileUpload => self.upload_file_dialog_with_task(resolved),
+            HotkeyType::FolderUpload => {
+                crate::flow_upload_dialogs::open_upload_folder_dialog(*self, resolved);
+            }
+            HotkeyType::ClipboardUpload => self.upload_clipboard_with_task(resolved),
+            HotkeyType::ClipboardUploadWithContentViewer => {
+                crate::flow_upload_dialogs::open_clipboard_upload_dialog(*self, resolved);
+            }
+            HotkeyType::UploadText => {
+                crate::flow_upload_dialogs::open_text_upload_dialog(*self, resolved, None);
+            }
+            HotkeyType::UploadURL => {
+                crate::flow_upload_dialogs::open_url_upload_dialog(*self, resolved);
+            }
+            HotkeyType::DragDropUpload => {
+                crate::flow_upload_dialogs::open_drag_drop_upload(*self, Some(resolved));
+            }
+            HotkeyType::ShortenURL => {
+                crate::flow_upload_dialogs::open_shorten_url_dialog(*self, resolved);
+            }
+            HotkeyType::ActiveWindowTopMost => {
+                if crate::store_settings::headless() {
+                    self.status_line.set("Toggled active window topmost".to_owned());
+                } else {
+                    let ok = sharex_capture::toggle_foreground_topmost();
+                    self.status_line.set(if ok {
+                        "Toggled active window topmost".to_owned()
+                    } else {
+                        "Could not toggle active window topmost".to_owned()
+                    });
+                }
+            }
+            HotkeyType::ActiveWindowBorderless => {
+                if crate::store_settings::headless() {
+                    self.status_line.set("Toggled active window borderless".to_owned());
+                } else {
+                    use sharex_tools::borderless_window as bw;
+                    if let Some(backend) = bw::backend() {
+                        let h = bw::foreground_window();
+                        if h > 0 {
+                            let exclude_taskbar = resolved.tools().borderless_window_settings.exclude_taskbar_area;
+                            match bw::manager().toggle(backend, h, exclude_taskbar) {
+                                Ok(_) => {
+                                    crate::sound_service::play(
+                                        sharex_core::NotificationSound::ActionCompleted,
+                                        &resolved,
+                                    );
+                                    self.status_line.set("Toggled active window borderless".to_owned());
+                                }
+                                Err(e) => {
+                                    self.status_line.set(format!("Borderless window failed: {e}"));
+                                }
+                            }
+                        } else {
+                            self.status_line.set("No active window found".to_owned());
+                        }
+                    } else {
+                        self.status_line.set("Borderless window is not available on this platform".to_owned());
+                    }
+                }
+            }
+            HotkeyType::ImageEditor => {
+                self.editing_task.with(|cell| *cell.borrow_mut() = Some(resolved));
+                self.open_editor_start_screen();
+            }
+            HotkeyType::ImageBeautifier => {
+                self.editing_task.with(|cell| *cell.borrow_mut() = Some(resolved));
+                self.open_editor_beautifier(None);
+            }
+            HotkeyType::PhotoEditor => self.open_photo_editor(),
+            HotkeyType::PixelEditor => {}
+            HotkeyType::ImageViewer => self.open_tool(ActiveTool::ImageViewer),
+            HotkeyType::ColorPicker => self.open_tool(ActiveTool::ColorPicker),
+            HotkeyType::BackgroundRemover => self.open_tool(ActiveTool::BackgroundRemover),
+            HotkeyType::ImageEffects => self.open_tool(ActiveTool::ImageEffects),
+            HotkeyType::ImageResizer => self.open_tool(ActiveTool::ImageResizer),
+            HotkeyType::ImageConverter => self.open_tool(ActiveTool::ImageConverter),
+            HotkeyType::ImageCombiner => self.open_tool(ActiveTool::ImageCombiner),
+            HotkeyType::ImageSplitter => self.open_tool(ActiveTool::ImageSplitter),
+            HotkeyType::ImageThumbnailer => self.open_tool(ActiveTool::ImageThumbnailer),
+            HotkeyType::ImageWatermark => self.open_tool(ActiveTool::ImageWatermark),
+            HotkeyType::ImageComparer => self.open_tool(ActiveTool::ImageComparer),
+            HotkeyType::IconConverter => self.open_tool(ActiveTool::IconConverter),
+            HotkeyType::OCR => self.open_tool(ActiveTool::Ocr),
+            HotkeyType::QRCode => self.open_tool(ActiveTool::QrCode),
+            HotkeyType::QRCodeDecodeFromScreen => crate::tool_qr_code::scan_qr_screen(*self),
+            HotkeyType::QRCodeScanRegion => crate::tool_qr_code::scan_qr_region(*self),
+            HotkeyType::HashCheck => self.open_tool(ActiveTool::HashChecker),
+            HotkeyType::Metadata => self.open_tool(ActiveTool::MetadataViewer),
+            HotkeyType::StripMetadata => self.strip_metadata_dialog_with_task(resolved),
+            HotkeyType::IndexFolder => self.open_tool(ActiveTool::DirectoryIndexer),
+            HotkeyType::ClipboardViewer => self.open_tool(ActiveTool::ClipboardViewer),
+            HotkeyType::InspectWindow => self.open_tool(ActiveTool::InspectWindow),
+            HotkeyType::NetworkMonitor => self.open_tool(ActiveTool::NetworkMonitor),
+            HotkeyType::MonitorTest => self.open_tool(ActiveTool::MonitorTest),
+            HotkeyType::BorderlessWindow => self.open_tool(ActiveTool::BorderlessWindow),
+            HotkeyType::AnalyzeImage => self.open_tool(ActiveTool::AnalyzeImage),
+            HotkeyType::AnimatedGifTrimmer => self.open_tool(ActiveTool::AnimatedGifTrimmer),
+            HotkeyType::VideoConverter => self.open_tool(ActiveTool::VideoConverter),
+            HotkeyType::VideoThumbnailer => self.open_tool(ActiveTool::VideoThumbnailer),
+            HotkeyType::VideoTrimmer => self.open_tool(ActiveTool::VideoTrimmer),
+            HotkeyType::AutoCapture => self.open_tool(ActiveTool::AutoCapture),
+            HotkeyType::StartAutoCapture => {
+                self.tools.auto_capture_autostart.set(true);
+                if crate::store_settings::headless() {
+                    self.tools.auto_capture_running.set(true);
+                }
+                self.open_tool(ActiveTool::AutoCapture);
+                self.status_line.set(tr(m::AutoCaptureWindow_Start).to_owned());
+            }
+            HotkeyType::StopAutoCapture => {
+                self.tools.auto_capture_autostart.set(false);
+                self.tools.auto_capture_running.set(false);
+                self.status_line.set(tr(m::AutoCaptureWindow_Ready).to_owned());
+            }
+            HotkeyType::ScrollingCapture => self.open_tool(ActiveTool::ScrollingCapture),
+            HotkeyType::ScreenRecorder => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::FFmpeg,
+                    sharex_core::enums::ScreenRecordStartMethod::Region,
+                    resolved,
+                );
+            }
+            HotkeyType::ScreenRecorderActiveWindow => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::FFmpeg,
+                    sharex_core::enums::ScreenRecordStartMethod::ActiveWindow,
+                    resolved,
+                );
+            }
+            HotkeyType::ScreenRecorderCustomRegion => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::FFmpeg,
+                    sharex_core::enums::ScreenRecordStartMethod::CustomRegion,
+                    resolved,
+                );
+            }
+            HotkeyType::StartScreenRecorder => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::FFmpeg,
+                    sharex_core::enums::ScreenRecordStartMethod::LastRegion,
+                    resolved,
+                );
+            }
+            HotkeyType::ScreenRecorderGIF => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::GIF,
+                    sharex_core::enums::ScreenRecordStartMethod::Region,
+                    resolved,
+                );
+            }
+            HotkeyType::ScreenRecorderGIFActiveWindow => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::GIF,
+                    sharex_core::enums::ScreenRecordStartMethod::ActiveWindow,
+                    resolved,
+                );
+            }
+            HotkeyType::ScreenRecorderGIFCustomRegion => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::GIF,
+                    sharex_core::enums::ScreenRecordStartMethod::CustomRegion,
+                    resolved,
+                );
+            }
+            HotkeyType::StartScreenRecorderGIF => {
+                crate::screen_recording::start_screen_recording_with_task(
+                    *self,
+                    sharex_core::enums::ScreenRecordOutput::GIF,
+                    sharex_core::enums::ScreenRecordStartMethod::LastRegion,
+                    resolved,
+                );
+            }
+            HotkeyType::StopScreenRecording => {
+                crate::screen_recording::stop_active_recording(*self);
+            }
+            HotkeyType::PauseScreenRecording => {
+                self.screen_record_window.update(|w| {
+                    crate::screen_recording::toggle_pause_backend(&self.screen_record_backend, w);
+                });
+            }
+            HotkeyType::AbortScreenRecording => {
+                crate::screen_recording::abort_active_recording(*self, false);
+            }
+            HotkeyType::Ruler => self.open_tool(ActiveTool::Ruler),
+            HotkeyType::ClassicRuler => self.open_classic_ruler_with_task(resolved),
+            HotkeyType::MouseHighlighter => self.open_tool(ActiveTool::MouseHighlighter),
+            HotkeyType::ScreenColorPicker => self.open_tool(ActiveTool::ScreenColorPicker),
+            HotkeyType::DisableHotkeys => self.toggle_disable_hotkeys_with(&resolved.general()),
+            HotkeyType::OpenMainWindow => {
+                if !crate::store_settings::headless() {
+                    let w = desktop::main_window();
+                    w.show();
+                    w.focus();
+                }
+                self.status_line.set(tr(m::MainMenuBuilder_ShowShareX).to_owned());
+            }
+            HotkeyType::OpenScreenshotsFolder => self.open_screenshots_folder_for(&resolved),
+            HotkeyType::OpenHistory => {
+                self.history_image_mode.set(false);
+                self.open_view(MainView::History);
+            }
+            HotkeyType::OpenImageHistory => {
+                self.history_image_mode.set(true);
+                self.open_view(MainView::History);
+            }
+            HotkeyType::ToggleTrayMenu => {
+                if !crate::store_settings::headless() {
+                    let items = crate::desktop_integration::build_tray_menu(*self);
+                    let _ = desktop::popup_menu(items);
+                }
+                self.status_line
+                    .set(sharex_core::text::hotkey_type_description(HotkeyType::ToggleTrayMenu).to_owned());
+            }
+            HotkeyType::ExitShareX => {
+                if !crate::store_settings::headless() {
+                    desktop::quit();
+                } else {
+                    self.status_line.set(tr(m::MainMenuBuilder_Exit).to_owned());
+                }
+            }
+        }
+    }
+
+    /// `TaskHelpers.OpenClassicRuler`: opens the frozen-screen region overlay with ruler ticks and
+    /// measurement telemetry, copying the measured rectangle text when confirmed.
+    pub fn open_classic_ruler_with_task(&self, task: TaskSettings) {
+        let store = *self;
+        self.start_select_region(move |rect| {
+            let text = sharex_nsh_region::selection::ruler_text(rect);
+            if !crate::store_settings::headless()
+                && let Ok(mut cb) = arboard::Clipboard::new()
+            {
+                let _ = cb.set_text(text.clone());
+            }
+            crate::sound_service::play(
+                sharex_core::NotificationSound::ActionCompleted,
+                &task,
+            );
+            store.status_line.set(text.replace('\n', " · "));
+        });
+        self.status_line
+            .set(sharex_core::text::hotkey_type_description(HotkeyType::ClassicRuler).to_owned());
+    }
+
+    /// `TaskHelpers.StripMetadata`: prompts for a file and strips its metadata.
+    pub fn strip_metadata_dialog_with_task(&self, task: TaskSettings) {
+        if crate::store_settings::headless() {
+            self.status_line
+                .set(sharex_core::text::hotkey_type_description(HotkeyType::StripMetadata).to_owned());
+            return;
+        }
+        let store = *self;
+        let picked = pick_paths(
+            nsh_core::file_dialog::OpenDialog::files()
+                .title(sharex_core::text::hotkey_type_description(HotkeyType::StripMetadata)),
+        );
+        spawn(async move {
+            if let Ok(Some(paths)) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                match sharex_tools::metadata::strip(&path) {
+                    Ok(()) => {
+                        crate::sound_service::play(
+                            sharex_core::NotificationSound::ActionCompleted,
+                            &task,
+                        );
+                        store.status_line.set(format!("Stripped metadata: {}", path.display()));
+                    }
+                    Err(e) => {
+                        store.status_line.set(format!("Strip metadata failed: {e}"));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn toggle_disable_hotkeys(&self) {
+        self.toggle_disable_hotkeys_with(&self.default_task_settings().general());
+    }
+
+    /// `TaskHelpers.ToggleHotkeys`: flips the setting and tells the user with a tip, when `general`
+    /// shows notifications.
+    pub fn toggle_disable_hotkeys_with(&self, general: &sharex_core::settings::task::TaskSettingsGeneral) {
+        let next = !self.disable_hotkeys.get_untracked();
+        self.disable_hotkeys.set(next);
+        crate::store_settings::update_app_config(|cfg| cfg.disable_hotkeys = next);
+        let msg = if next {
+            tr(m::TaskHelpers_ToggleHotkeys_Hotkeys_disabled_)
+        } else {
+            tr(m::TaskHelpers_ToggleHotkeys_Hotkeys_enabled_)
+        };
+        self.status_line.set(msg.to_owned());
+        crate::flow_diagnostics::show_task_tip(*self, general, msg);
+    }
+
+    pub fn toggle_view_mode(&self) {
+        let next = match self.view_mode.get_untracked() {
+            TaskViewMode::ListView => TaskViewMode::ThumbnailView,
+            TaskViewMode::ThumbnailView => TaskViewMode::ListView,
+        };
+        self.set_view_mode(next);
+    }
+
+    pub fn set_view_mode(&self, mode: TaskViewMode) {
+        self.view_mode.set(mode);
+        crate::store_settings::update_app_config(|cfg| cfg.task_view_mode = mode);
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.with(Vec::len)
+    }
+
+    pub fn entry_ids(&self) -> Vec<u64> {
+        self.entries.with(|list| list.iter().map(|e| e.id).collect())
+    }
+
+    pub fn is_task_selected(&self, id: u64) -> bool {
+        self.selected_task_ids.with(|sel| sel.contains(&id))
+    }
+
+    pub fn clear_task_selection(&self) {
+        self.selected_task_ids.set(Vec::new());
+        self.selection_anchor.set(None);
+    }
+
+    pub fn select_task_with_modifiers(
+        &self,
+        id: u64,
+        ordered_ids: &[u64],
+        ctrl: bool,
+        shift: bool,
+    ) {
+        let Some(index) = ordered_ids.iter().position(|&x| x == id) else {
+            return;
+        };
+        let anchor = self
+            .selection_anchor
+            .get_untracked()
+            .and_then(|a| ordered_ids.iter().position(|&x| x == a));
+        self.selected_task_ids.update(|sel| match anchor {
+            Some(anchor_idx) if shift => {
+                if !ctrl {
+                    sel.clear();
+                }
+                let step: isize = if index >= anchor_idx { 1 } else { -1 };
+                let mut i = anchor_idx as isize;
+                loop {
+                    let cur = ordered_ids[i as usize];
+                    if !sel.contains(&cur) {
+                        sel.push(cur);
+                    }
+                    if i == index as isize {
+                        break;
+                    }
+                    i += step;
+                }
+            }
+            _ if ctrl => {
+                if let Some(pos) = sel.iter().position(|&x| x == id) {
+                    sel.remove(pos);
+                } else {
+                    sel.push(id);
+                }
+                self.selection_anchor.set(Some(id));
+            }
+            _ => {
+                sel.clear();
+                sel.push(id);
+                self.selection_anchor.set(Some(id));
+            }
+        });
+    }
+
+    pub fn right_select_task(&self, id: u64) {
+        if !self.is_task_selected(id) {
+            self.selected_task_ids.set(vec![id]);
+            self.selection_anchor.set(Some(id));
+        }
+    }
+
+    pub fn selected_entries(&self) -> Vec<CaptureEntry> {
+        let sel = self.selected_task_ids.get_untracked();
+        self.entries.with_untracked(|list| {
+            sel.iter()
+                .filter_map(|id| list.iter().find(|e| e.id == *id).cloned())
+                .collect()
+        })
+    }
+
+    pub fn stop_tasks(&self, ids: &[u64]) {
+        self.entries.update(|list| {
+            for e in list.iter_mut() {
+                if ids.contains(&e.id) {
+                    if let Some(ref flag) = e.upload_cancel {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if matches!(
+                        e.task_status,
+                        TaskStatus::InQueue | TaskStatus::Preparing | TaskStatus::Working
+                    ) {
+                        e.task_status = TaskStatus::Stopping;
+                        e.status = tr(m::UploadTask_Stop_Stopping).to_owned();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop_all_uploads(&self) {
+        let active_ids: Vec<u64> = self.entries.with_untracked(|list| {
+            list.iter()
+                .filter(|e| {
+                    matches!(
+                        e.task_status,
+                        TaskStatus::InQueue | TaskStatus::Preparing | TaskStatus::Working
+                    )
+                })
+                .map(|e| e.id)
+                .collect()
+        });
+        if !active_ids.is_empty() {
+            self.stop_tasks(&active_ids);
+        }
+        self.status_line.set(tr(m::UploadTask_OnUploadCompleted_Stopped).to_owned());
+    }
+
+    pub fn remove_tasks(&self, ids: &[u64]) {
+        self.stop_tasks(ids);
+        let removed: Vec<CaptureEntry> = self.entries.with_untracked(|list| {
+            list.iter().filter(|e| ids.contains(&e.id)).cloned().collect()
+        });
+        self.entries
+            .update(|list| list.retain(|e| !ids.contains(&e.id)));
+        self.selected_task_ids
+            .update(|sel| sel.retain(|id| !ids.contains(id)));
+        if self
+            .selection_anchor
+            .get_untracked()
+            .is_some_and(|a| ids.contains(&a))
+        {
+            self.selection_anchor.set(None);
+        }
+        if !removed.is_empty() {
+            let keys: Vec<(String, String)> = removed
+                .iter()
+                .map(|e| (e.path.clone().unwrap_or_default(), e.url.clone().unwrap_or_default()))
+                .collect();
+            self.recent_tasks.update(|rt| {
+                rt.retain(|r| {
+                    !keys
+                        .iter()
+                        .any(|(p, u)| *p == r.file_path && *u == r.url)
+                });
+            });
+            self.persist_recent_tasks();
+        }
+    }
+
+    pub fn clear_all_tasks(&self) {
+        let all_ids = self.entry_ids();
+        self.stop_tasks(&all_ids);
+        self.entries.set(Vec::new());
+        self.selected_task_ids.set(Vec::new());
+        self.selection_anchor.set(None);
+        self.recent_tasks.set(Vec::new());
+        crate::store_settings::update_app_config(|cfg| {
+            cfg.other.insert("RecentTasks".into(), serde_json::Value::Null);
+        });
+        self.status_line.set(tr(m::MainWindow_ClearTaskList).to_owned());
+    }
+
+    fn persist_recent_tasks(&self) {
+        if crate::store_settings::headless() {
+            return;
+        }
+        let recent = self.recent_tasks.get_untracked();
+        crate::store_settings::update_app_config(|cfg| {
+            main_recent_tasks::save_to_config(&recent, cfg);
+        });
+    }
+
+    fn record_recent_task_from_entry(&self, entry: &CaptureEntry) {
+        let rt = RecentTask {
+            file_path: entry.path.clone().unwrap_or_default(),
+            url: entry.url.clone().unwrap_or_default(),
+            thumbnail_url: entry.thumbnail_url.clone().unwrap_or_default(),
+            deletion_url: entry.deletion_url.clone().unwrap_or_default(),
+            shortened_url: entry.shortened_url.clone().unwrap_or_default(),
+            time: main_recent_tasks::json_time(chrono::Local::now()),
+        };
+        if rt.text().is_empty() {
+            return;
+        }
+        let cfg = crate::store_settings::load_app_config();
+        let max = main_recent_tasks::max_count(&cfg);
+        self.recent_tasks.update(|list| {
+            while list.len() >= max {
+                list.remove(0);
+            }
+            list.push(rt);
+        });
+        self.persist_recent_tasks();
+    }
+
+    pub fn is_hotkey_registered(&self, index: usize) -> bool {
+        self.registered_hotkeys.with(|v| v.contains(&index))
+    }
+
+    pub fn can_combine_tasks(&self, src_id: u64, dst_id: u64) -> bool {
+        if src_id == dst_id {
+            return false;
+        }
+        self.entries.with_untracked(|list| {
+            let find_img = |id: u64| {
+                list.iter()
+                    .find(|e| e.id == id)
+                    .and_then(|e| e.path.as_deref())
+                    .map(PathBuf::from)
+                    .is_some_and(|p| p.is_file() && is_image_file(&p))
+            };
+            find_img(src_id) && find_img(dst_id)
+        })
+    }
+
+    pub fn combine_task_ids(
+        &self,
+        src_id: u64,
+        dst_id: u64,
+        orientation: ImageCombinerOrientation,
+    ) {
+        let files: Vec<PathBuf> = self.entries.with_untracked(|list| {
+            [src_id, dst_id]
+                .into_iter()
+                .filter_map(|id| {
+                    list.iter()
+                        .find(|e| e.id == id)
+                        .and_then(|e| e.path.as_deref())
+                        .map(PathBuf::from)
+                })
+                .collect()
+        });
+        if files.len() == 2 {
+            self.combine_image_files(files, orientation);
+        }
+    }
+
+    pub fn combine_image_files(
+        &self,
+        files: Vec<PathBuf>,
+        orientation: ImageCombinerOrientation,
+    ) {
+        let orient = match orientation {
+            ImageCombinerOrientation::Horizontal => sharex_tools::image_combiner::Orientation::Horizontal,
+            ImageCombinerOrientation::Vertical => sharex_tools::image_combiner::Orientation::Vertical,
+        };
+        let options = sharex_tools::image_combiner::CombineOptions {
+            orientation: orient,
+            ..Default::default()
+        };
+        if let Some(combined) = sharex_tools::image_combiner::combine_files(&files, &options) {
+            let task = self.default_task_settings();
+            self.record_captured_image_with_task(combined, "Combined", task, false);
+        } else {
+            self.status_line.set("Could not combine selected images.".to_owned());
+        }
+    }
+
+    pub fn open_editor_from_file(&self, path: &std::path::Path) {
+        match crate::capture_service::load_rgba_image(path) {
+            Ok(img) => {
+                self.latest_captured_image
+                    .with(|cell| *cell.borrow_mut() = Some(img.clone()));
+                self.open_editor_with_options(img, Some(path.to_path_buf()), false, false);
+            }
+            Err(err) => self.status_line.set(format!("Could not open image: {err}")),
+        }
+    }
+
+    pub fn open_photo_editor_from_file(&self, path: &std::path::Path) {
+        match crate::capture_service::load_rgba_image(path) {
+            Ok(img) => {
+                self.latest_captured_image
+                    .with(|cell| *cell.borrow_mut() = Some(img.clone()));
+                let title = path.file_name().and_then(|n| n.to_str());
+                self.open_photo_editor_with_image(img, title);
+                self.status_line
+                    .set(format!("Photo Editor open ({})", path.display()));
+            }
+            Err(err) => self.status_line.set(format!("Could not open image: {err}")),
+        }
+    }
+
+    pub fn open_photo_editor_with_image(&self, img: RgbaImage, title: Option<&str>) {
+        self.active_flyout.set(None);
+        let w = img.width();
+        let h = img.height();
+        let session = PhotoSession::from_rgba(&img, title);
+        let src = session.render_src();
+        let names = session.layer_names();
+        self.photo_session.with(|cell| {
+            *cell.borrow_mut() = Some(session);
+        });
+        self.photo_rendered.set(Some(src));
+        self.photo_layers.set(names);
+        self.photo_open.set(true);
+        self.status_line
+            .set(format!("Photo Editor open ({w}×{h})"));
+    }
+
+    pub fn selected_or_latest_image(&self) -> Option<(RgbaImage, Option<String>)> {
+        let selected_path = self.selected_task_ids.with_untracked(|ids| {
+            ids.first().copied().and_then(|sel| {
+                self.entries.with_untracked(|list| {
+                    list.iter()
+                        .find(|e| e.id == sel)
+                        .and_then(|e| e.path.as_deref())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_file() && is_image_file(p))
+                })
+            })
+        });
+        if let Some(p) = selected_path
+            && let Ok(img) = crate::capture_service::load_rgba_image(&p)
+        {
+            let name = p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            return Some((img, name));
+        }
+
+        let recent_path = self.entries.with_untracked(|list| {
+            list.iter()
+                .filter_map(|e| e.path.as_deref())
+                .map(PathBuf::from)
+                .find(|p| p.is_file() && is_image_file(p))
+        });
+        if let Some(p) = recent_path
+            && let Ok(img) = crate::capture_service::load_rgba_image(&p)
+        {
+            let name = p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            return Some((img, name));
+        }
+
+        if let Some(img) = self.latest_captured_image.with(|cell| cell.borrow().clone()) {
+            return Some((img, None));
+        }
+
+        if !crate::store_settings::headless()
+            && let Some(img) = sharex_core::clipboard::read_image_by_mime().or_else(|| {
+                arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.get_image())
+                    .ok()
+                    .and_then(|raw| {
+                        RgbaImage::from_raw(
+                            raw.width as u32,
+                            raw.height as u32,
+                            raw.bytes.into_owned(),
+                        )
+                    })
+            })
+        {
+            return Some((img, None));
+        }
+        None
+    }
+
+    pub fn run_ocr_on_file(&self, path: PathBuf) {
+        self.open_tool(ActiveTool::Ocr);
+        if crate::store_settings::headless() {
+            self.status_line.set(format!("OCR queued for {}", path.display()));
+            return;
+        }
+        let store = *self;
+        let job = blocking(move || -> anyhow::Result<String> {
+            let img = crate::capture_service::load_rgba_image(&path)?;
+            let res = sharex_ocr::recognize(&img)?;
+            Ok(res.text(false, false, "\n"))
+        });
+        spawn(async move {
+            match job.await {
+                Ok(Ok(txt)) => {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(txt.clone());
+                    }
+                    store.status_line.set(format!("OCR ({} chars copied)", txt.len()));
+                }
+                Ok(Err(err)) => store.status_line.set(format!("OCR failed: {err}")),
+                Err(err) => store.status_line.set(format!("OCR task error: {err}")),
+            }
+        });
+    }
+
+    fn build_editor_config(&self, show_start_screen: bool, open_background_panel: bool) -> sharex_nsh_editor::EditorConfig {
+        let store = *self;
+        let task_pin = self.default_task_settings();
+        let task_print = task_pin.clone();
+        let task_up = task_pin.clone();
+        let task_run = task_pin.clone();
+        let fetch: sharex_nsh_editor::start_screen::FetchUrl = Arc::new(|url: &str| {
+            sharex_uploaders::http::download_bytes(
+                &sharex_uploaders::Job::default(),
+                url,
+                100 * 1024 * 1024,
+            )
+        });
+        sharex_nsh_editor::EditorConfig {
+            show_file_menu: true,
+            show_bottom_toolbar: true,
+            services: sharex_nsh_editor::HostServices {
+                pin: Some(std::rc::Rc::new(move |img| {
+                    let _ = &task_pin;
+                    crate::flow_quick_actions::pin_image(store, img);
+                })),
+                print: Some(std::rc::Rc::new(move |img| {
+                    let _ = &task_print;
+                    crate::flow_quick_actions::open_print_window(store, img, false);
+                })),
+                upload: Some(std::rc::Rc::new(move |img| {
+                    store.record_captured_image_with_task(img, "Edited", task_up.clone(), true);
+                })),
+                capture_region: None,
+                capture_fullscreen: Some(std::rc::Rc::new(move |done| {
+                    let img = crate::capture_service::capture_desktop_with_cursor(
+                        store.show_cursor.get_untracked(),
+                    )
+                    .ok()
+                    .map(|s| s.image);
+                    done(img);
+                })),
+                copy: None,
+                save: None,
+                save_as: None,
+            },
+            on_options: Some(std::rc::Rc::new(|opts| {
+                crate::store_settings::update_app_config(|cfg| {
+                    cfg.default_task_settings.set_image_editor_options(opts);
+                });
+            })),
+            show_start_screen,
+            fetch_url: Some(fetch),
+            run_tasks: Some(std::rc::Rc::new(move |img| {
+                store.record_captured_image_with_task(img, "Edited", task_run.clone(), false);
+            })),
+            open_background_panel,
+            continue_workflow: self.editing_task.with(|c| c.borrow().is_some()),
+        }
+    }
+
+    pub fn open_editor_with_options(
+        &self,
+        img: RgbaImage,
+        path: Option<PathBuf>,
+        show_start_screen: bool,
+        open_background_panel: bool,
+    ) {
+        self.active_flyout.set(None);
+        let options = crate::store_settings::load_app_config()
+            .default_task_settings
+            .image_editor_options();
+        let config = self.build_editor_config(show_start_screen, open_background_panel);
+        let mut session = EditorSession::with_options(img, path, options, config);
+        if open_background_panel {
+            session.background_open = true;
+        }
+        let tool = session.editor.tool;
+        let src = session.render_src();
+        self.editor_session.with(|cell| {
+            *cell.borrow_mut() = Some(session);
+        });
+        self.editor_rendered.set(Some(src));
+        self.editor_tool.set(tool);
+        self.editor_open.set(true);
+        self.status_line
+            .set(tr(m::MainMenuBuilder_ImageEditor).to_owned());
+    }
+
+    pub fn open_editor_with_image(&self, img: RgbaImage) {
+        self.open_editor_with_options(img, None, false, false);
+    }
+
+    pub fn open_editor_start_screen(&self) {
+        self.open_editor_with_options(sharex_nsh_editor::blank_image(), None, true, false);
+    }
+
+    pub fn open_editor_beautifier(&self, path: Option<PathBuf>) {
+        if let Some(p) = path
+            && let Ok(img) = crate::capture_service::load_rgba_image(&p)
+        {
+            self.open_editor_with_options(img, Some(p), false, true);
+        } else if let Some((img, _)) = self.selected_or_latest_image() {
+            self.open_editor_with_options(img, None, false, true);
+        } else {
+            self.open_editor_with_options(sharex_nsh_editor::blank_image(), None, false, true);
+        }
+    }
+
+    pub fn open_editor_sample(&self) {
+        if let Some((img, _)) = self.selected_or_latest_image() {
+            self.open_editor_with_image(img);
+            return;
+        }
+        let img = RgbaImage::from_pixel(960, 540, image::Rgba([28, 32, 40, 255]));
+        self.open_editor_with_image(img);
+    }
+
+    pub fn open_photo_editor(&self) {
+        if let Some((img, title)) = self.selected_or_latest_image() {
+            self.open_photo_editor_with_image(img, title.as_deref());
+            return;
+        }
+        self.active_flyout.set(None);
+        let session = PhotoSession::new(960, 540);
+        let src = session.render_src();
+        let names = session.layer_names();
+        self.photo_session.with(|cell| {
+            *cell.borrow_mut() = Some(session);
+        });
+        self.photo_rendered.set(Some(src));
+        self.photo_layers.set(names);
+        self.photo_open.set(true);
+        self.status_line
+            .set("Photo Editor open (sharex-photo-editor)".to_owned());
+    }
+
+    pub fn open_tool(&self, tool: ActiveTool) {
+        self.active_flyout.set(None);
+        self.active_tool.set(tool);
+        if self.tools.open_window(tool) {
+            return;
+        }
+        self.main_view.set(MainView::Tools);
+    }
+
+    pub fn save_edited_image(&self, img: RgbaImage) {
+        self.editor_open.set(false);
+        self.photo_open.set(false);
+        let mut task = self
+            .editing_task
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(|| self.default_task_settings());
+        task.after_capture_job.set(AfterCaptureTasks::AnnotateImage, false);
+        task.after_capture_job.set(AfterCaptureTasks::OpenInPhotoEditor, false);
+        self.record_captured_image_with_task(img, "Edited", task, false);
+    }
+
+    fn custom_screenshots_dir(task: &TaskSettings) -> Option<PathBuf> {
+        if task.override_screenshots_folder && !task.screenshots_folder.trim().is_empty() {
+            Some(PathBuf::from(task.screenshots_folder.trim()))
+        } else {
+            None
+        }
+    }
+
+    pub fn uploader_interaction(&self) -> Arc<dyn sharex_uploaders::Interaction> {
+        Arc::new(crate::flow_upload_dialogs::NshInteraction::new(
+            self.flow.prompt_tx.get_untracked(),
+        ))
+    }
+
+    fn destinations_from_task(task: &TaskSettings) -> sharex_uploaders::Destinations {
+        sharex_uploaders::Destinations {
+            image: task.image_destination.clone(),
+            image_file: task.image_file_destination.clone(),
+            text: task.text_destination.clone(),
+            text_file: task.text_file_destination.clone(),
+            file: task.file_destination.clone(),
+            url_shortener: task.url_shortener_destination.clone(),
+        }
+    }
+
+    fn apply_clipboard_and_after_upload(
+        &self,
+        label: &str,
+        result: sharex_uploaders::UploadResult,
+        task: &TaskSettings,
+        cfg: &sharex_uploaders::UploadersConfig,
+        entry_id: Option<u64>,
+    ) {
+        if !result.errors.is_empty() {
+            let msg = result.errors.join("; ");
+            if let Some(id) = entry_id {
+                self.entries.update(|list| {
+                    if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                        e.task_status = TaskStatus::Failed;
+                        e.status = tr(m::TaskManager_task_UploadCompleted_Error).to_owned();
+                        e.error = Some(msg.clone());
+                        e.upload_result = Some(result.clone());
+                    }
+                });
+            }
+            self.status_line.set(format!("{label} failed: {msg}"));
+            crate::flow_diagnostics::show_task_error_toast(*self, &task.general(), &msg);
+            return;
+        }
+        let mut url = if !result.shortened_url.is_empty() {
+            result.shortened_url.clone()
+        } else {
+            result.url.clone()
+        };
+        if url.is_empty() {
+            let mut recorded = None;
+            if let Some(id) = entry_id {
+                self.entries.update(|list| {
+                    if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                        e.task_status = TaskStatus::Completed;
+                        e.status = tr(m::UploadTask_OnUploadCompleted_Done).to_owned();
+                        e.upload_result = Some(result.clone());
+                        recorded = Some(e.clone());
+                    }
+                });
+            }
+            self.status_line
+                .set(format!("{label} completed (no URL returned)."));
+            if let Some(entry) = recorded {
+                if task
+                    .after_upload_job
+                    .contains(AfterUploadTasks::ShowAfterUploadWindow)
+                {
+                    crate::flow_capture_upload::open_after_upload_window(*self, entry.clone(), true);
+                }
+                crate::flow_diagnostics::show_task_completed_toast(*self, &task.general(), &entry);
+            }
+            return;
+        }
+        let after_upload = task.after_upload_job;
+        let mut final_short = result.shortened_url.clone();
+        if after_upload.contains(AfterUploadTasks::UseURLShortener)
+            && result.shortened_url.is_empty()
+        {
+            let dests = Self::destinations_from_task(task);
+            let job = sharex_uploaders::Job::default();
+            let interaction: Arc<dyn sharex_uploaders::Interaction> =
+                Arc::new(sharex_uploaders::NoInteraction);
+            let shortened = sharex_uploaders::shorten_url(&job, cfg, &dests, &url, &interaction);
+            if !shortened.shortened_url.is_empty() {
+                final_short = shortened.shortened_url.clone();
+                url = shortened.shortened_url;
+            } else if !shortened.url.is_empty() {
+                final_short = shortened.url.clone();
+                url = shortened.url;
+            }
+        }
+        if after_upload.contains(AfterUploadTasks::ShareURL)
+            && !task.url_sharing_service_destination.is_empty()
+        {
+            let job = sharex_uploaders::Job::default();
+            let interaction: Arc<dyn sharex_uploaders::Interaction> =
+                Arc::new(sharex_uploaders::NoInteraction);
+            let _ = sharex_uploaders::share_url(
+                &job,
+                cfg,
+                &task.url_sharing_service_destination,
+                &url,
+                &interaction,
+            );
+        }
+        if after_upload.contains(AfterUploadTasks::CopyURLToClipboard)
+            && !crate::store_settings::headless()
+            && let Ok(mut cb) = arboard::Clipboard::new()
+        {
+            let _ = cb.set_text(url.clone());
+        }
+        if after_upload.contains(AfterUploadTasks::OpenURL)
+            && !crate::store_settings::headless()
+        {
+            sharex_core::shell::open_url(&url);
+        }
+        if let Some(id) = entry_id {
+            let mut recorded = None;
+            self.entries.update(|list| {
+                if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                    e.task_status = TaskStatus::Completed;
+                    e.status = tr(m::UploadTask_OnUploadCompleted_Done).to_owned();
+                    if !result.url.is_empty() {
+                        e.url = Some(result.url.clone());
+                    } else {
+                        e.url = Some(url.clone());
+                    }
+                    if !final_short.is_empty() {
+                        e.shortened_url = Some(final_short.clone());
+                    }
+                    if !result.thumbnail_url.is_empty() {
+                        e.thumbnail_url = Some(result.thumbnail_url.clone());
+                    }
+                    if !result.deletion_url.is_empty() {
+                        e.deletion_url = Some(result.deletion_url.clone());
+                    }
+                    e.upload_result = Some(result.clone());
+                    recorded = Some(e.clone());
+                }
+            });
+            if let Some(entry) = recorded {
+                self.record_recent_task_from_entry(&entry);
+                if after_upload.contains(AfterUploadTasks::ShowAfterUploadWindow) {
+                    crate::flow_capture_upload::open_after_upload_window(*self, entry.clone(), true);
+                }
+                crate::flow_diagnostics::show_task_completed_toast(*self, &task.general(), &entry);
+            }
+        }
+        self.status_line.set(format!("{label}: {url}"));
+    }
+
+    pub fn record_captured_image_with_task(
+        &self,
+        img: RgbaImage,
+        prefix: &str,
+        task: TaskSettings,
+        allow_annotate: bool,
+    ) {
+        if task.general().toast_window_auto_hide {
+            self.flow.close_toast();
+        }
+        let flags = task.after_capture_job;
+        if flags.contains(AfterCaptureTasks::ShowQuickTaskMenu) {
+            crate::flow_quick_actions::open_quick_task_menu(
+                *self,
+                img,
+                prefix,
+                task,
+                allow_annotate,
+            );
+            return;
+        }
+        if flags.contains(AfterCaptureTasks::ShowAfterCaptureWindow) {
+            crate::flow_capture_upload::open_after_capture_window(
+                *self,
+                img,
+                prefix,
+                task,
+            );
+            return;
+        }
+        self.finish_captured_image_with_task(img, prefix, task, allow_annotate, None);
+    }
+
+    pub fn finish_captured_image_with_task(
+        &self,
+        img: RgbaImage,
+        prefix: &str,
+        task: TaskSettings,
+        allow_annotate: bool,
+        name_override: Option<String>,
+    ) {
+        self.latest_captured_image
+            .with(|cell| *cell.borrow_mut() = Some(img.clone()));
+        crate::sound_service::play(sharex_core::NotificationSound::Capture, &task);
+        let flags = task.after_capture_job;
+        if allow_annotate && flags.contains(AfterCaptureTasks::AnnotateImage) {
+            self.editing_task
+                .with(|cell| *cell.borrow_mut() = Some(task));
+            self.open_editor_with_image(img);
+            return;
+        }
+        if allow_annotate && flags.contains(AfterCaptureTasks::OpenInPhotoEditor) {
+            self.editing_task
+                .with(|cell| *cell.borrow_mut() = Some(task));
+            self.open_photo_editor_with_image(img, Some(prefix));
+            return;
+        }
+
+        let copy = flags.contains(AfterCaptureTasks::CopyImageToClipboard);
+        let save = flags.contains(AfterCaptureTasks::SaveImageToFile);
+        let custom_dir = Self::custom_screenshots_dir(&task);
+        let dir = custom_dir.clone().unwrap_or_else(capture_service::screenshots_dir);
+        let target_path = if let Some(ref stem) = name_override {
+            let trimmed = stem.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let with_ext = if trimmed.to_ascii_lowercase().ends_with(".png") {
+                    trimmed.to_owned()
+                } else {
+                    format!("{trimmed}.png")
+                };
+                Some(dir.join(with_ext))
+            }
+        } else {
+            None
+        };
+        if save
+            && task.image().file_exist_action == FileExistAction::Ask
+            && let Some(ref p) = target_path
+            && p.exists()
+        {
+            crate::flow_capture_upload::open_file_exist_window(
+                *self,
+                p.clone(),
+                Some(crate::flow_capture_upload::PendingCaptureSave {
+                    img: Arc::new(img),
+                    prefix: prefix.to_owned(),
+                    task,
+                    copy,
+                }),
+            );
+            return;
+        }
+        self.complete_pending_capture_after_file_exist(
+            crate::flow_capture_upload::PendingCaptureSave {
+                img: Arc::new(img),
+                prefix: prefix.to_owned(),
+                task,
+                copy,
+            },
+            target_path,
+        );
+    }
+
+    pub fn complete_pending_capture_after_file_exist(
+        &self,
+        pending: crate::flow_capture_upload::PendingCaptureSave,
+        explicit_path: Option<PathBuf>,
+    ) {
+        let img = (*pending.img).clone();
+        let task = pending.task;
+        let flags = task.after_capture_job;
+        let copy = pending.copy;
+        let save = flags.contains(AfterCaptureTasks::SaveImageToFile);
+        if save
+            && flags.contains(AfterCaptureTasks::SaveImageToFileWithDialog)
+            && explicit_path.is_none()
+            && !crate::store_settings::headless()
+        {
+            let store = *self;
+            let suggested = format!(
+                "ShareX_{}_{}.png",
+                pending.prefix,
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            );
+            let dir = Self::custom_screenshots_dir(&task)
+                .unwrap_or_else(capture_service::screenshots_dir);
+            let picked = pick_save_path(
+                SaveDialog::new()
+                    .title(sharex_core::text::after_capture_task_description(
+                        AfterCaptureTasks::SaveImageToFileWithDialog,
+                    ))
+                    .file_name(suggested)
+                    .directory(dir),
+            );
+            let pending_for_save = crate::flow_capture_upload::PendingCaptureSave {
+                img: Arc::clone(&pending.img),
+                prefix: pending.prefix.clone(),
+                task,
+                copy,
+            };
+            spawn(async move {
+                if let Ok(Some(chosen)) = picked.await {
+                    store.complete_pending_capture_after_file_exist(pending_for_save, Some(chosen));
+                } else {
+                    store.status_line.set(tr(m::DebugLogWindow_Cancel).to_owned());
+                }
+            });
+            return;
+        }
+        let w = img.width();
+        let h = img.height();
+        let preview = ImageSrc::rgba(w, h, img.as_raw().clone());
+        self.latest_preview.set(Some((preview.clone(), w, h)));
+
+        if flags.contains(AfterCaptureTasks::PinToScreen) {
+            crate::flow_quick_actions::pin_image(*self, img.clone());
+        }
+        if flags.contains(AfterCaptureTasks::SendImageToPrinter) {
+            crate::flow_quick_actions::open_print_window(*self, img.clone(), false);
+        }
+        if flags.contains(AfterCaptureTasks::DoOCR) {
+            let store = *self;
+            let ocr_img = img.clone();
+            if crate::store_settings::headless() {
+                self.status_line.set(tr(m::MainMenuBuilder_OCR).to_owned());
+            } else {
+                let job = blocking(move || -> anyhow::Result<String> {
+                    let res = sharex_ocr::recognize(&ocr_img)?;
+                    Ok(res.text(false, false, "\n"))
+                });
+                spawn(async move {
+                    match job.await {
+                        Ok(Ok(txt)) if !txt.trim().is_empty() => {
+                            let _ = sharex_core::clipboard::copy_text(&txt);
+                            crate::flow_upload_dialogs::open_output_box(
+                                store,
+                                "OCR".to_owned(),
+                                txt,
+                            );
+                        }
+                        Ok(Ok(_)) => store.status_line.set("OCR found no text.".to_owned()),
+                        Ok(Err(e)) => store.status_line.set(format!("OCR failed: {e}")),
+                        Err(e) => store.status_line.set(format!("OCR error: {e}")),
+                    }
+                });
+            }
+        }
+        if flags.contains(AfterCaptureTasks::ScanQRCode) {
+            let decoded = sharex_tools::qr_code::scan(&img);
+            if decoded.is_empty() {
+                self.status_line.set("No QR code found in capture.".to_owned());
+            } else {
+                let joined = decoded.join("\n");
+                if !crate::store_settings::headless() {
+                    let _ = sharex_core::clipboard::copy_text(&joined);
+                }
+                crate::flow_upload_dialogs::open_output_box(
+                    *self,
+                    "QR Code".to_owned(),
+                    joined,
+                );
+            }
+        }
+
+        let saved_res = if let Some(target) = explicit_path {
+            if save {
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let final_target = match task.image().file_exist_action {
+                    FileExistAction::UniqueName if target.exists() => {
+                        sharex_core::task_helpers::unique_file_path(&target)
+                    }
+                    _ => target,
+                };
+                image::DynamicImage::ImageRgba8(img.clone())
+                    .save(&final_target)
+                    .map_err(anyhow::Error::from)
+                    .map(|()| {
+                        if copy && !crate::store_settings::headless() {
+                            let _ = sharex_core::clipboard::copy_image(&img);
+                        }
+                        let name = sharex_core::files::file_name(&final_target);
+                        (Some(final_target), name)
+                    })
+            } else {
+                capture_service::finalize_capture_in_dir(
+                    &img,
+                    &pending.prefix,
+                    copy,
+                    false,
+                    None,
+                )
+            }
+        } else {
+            let custom_dir = Self::custom_screenshots_dir(&task);
+            capture_service::finalize_capture_in_dir(
+                &img,
+                &pending.prefix,
+                copy,
+                save,
+                custom_dir.as_deref(),
+            )
+        };
+
+        match saved_res {
+            Ok((path, file_name)) => {
+                if let Some(ref saved) = path
+                    && !crate::store_settings::headless()
+                {
+                    if flags.contains(AfterCaptureTasks::CopyFileToClipboard) {
+                        let _ = sharex_core::clipboard::copy_file(saved);
+                    }
+                    if flags.contains(AfterCaptureTasks::CopyFilePathToClipboard) {
+                        let _ = sharex_core::clipboard::copy_text(&saved.display().to_string());
+                    }
+                    if flags.contains(AfterCaptureTasks::CopyFolderPathToClipboard)
+                        && let Some(parent) = saved.parent()
+                    {
+                        let _ = sharex_core::clipboard::copy_text(&parent.display().to_string());
+                    }
+                    if flags.contains(AfterCaptureTasks::ShowInExplorer) {
+                        sharex_core::shell::show_in_explorer(saved);
+                    }
+                }
+
+                let mut thumb_path_str = None;
+                if flags.contains(AfterCaptureTasks::SaveThumbnailImageToFile)
+                    && let Some(ref saved) = path
+                    && !crate::store_settings::headless()
+                {
+                    let tw = task.image().thumbnail_width.max(1) as u32;
+                    let th = task.image().thumbnail_height.max(1) as u32;
+                    let resized = image::imageops::resize(
+                        &img,
+                        tw,
+                        th,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    let stem = sharex_core::files::file_stem(saved);
+                    let thumb_dir = saved
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_else(capture_service::screenshots_dir);
+                    let thumb_file = thumb_dir.join(format!(
+                        "{stem}{}.png",
+                        task.image().thumbnail_name
+                    ));
+                    if image::DynamicImage::ImageRgba8(resized)
+                        .save(&thumb_file)
+                        .is_ok()
+                    {
+                        thumb_path_str = Some(thumb_file.to_string_lossy().into_owned());
+                    }
+                }
+                if flags.contains(AfterCaptureTasks::PerformActions)
+                    && let Some(ref saved) = path
+                    && let Some(ref actions) = task.external_programs
+                    && !crate::store_settings::headless()
+                {
+                    let actions_clone = actions.clone();
+                    let saved_clone = saved.clone();
+                    let store = *self;
+                    let job = blocking(move || {
+                        sharex_core::external_program::run_all(&actions_clone, &saved_clone)
+                    });
+                    spawn(async move {
+                        if let Ok(Err(failed)) = job.await {
+                            store
+                                .status_line
+                                .set(format!("External action failed: {}", failed.display()));
+                        }
+                    });
+                }
+                let id = self.next_id.get_untracked();
+                self.next_id.set(id + 1);
+                let path_str = path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let should_upload = flags.contains(AfterCaptureTasks::UploadImageToHost)
+                    && !self.uploads_disabled_untracked();
+                let entry = CaptureEntry {
+                    id,
+                    label: file_name.clone(),
+                    dimensions: format!("{w}×{h}"),
+                    status: tr(if should_upload {
+                        m::UploadTask_DoUploadJob_Uploading
+                    } else {
+                        m::UploadTask_OnUploadCompleted_Done
+                    })
+                    .to_owned(),
+                    task_status: if should_upload {
+                        TaskStatus::Working
+                    } else {
+                        TaskStatus::Completed
+                    },
+                    path: path_str.clone(),
+                    url: None,
+                    shortened_url: None,
+                    thumbnail_url: None,
+                    deletion_url: None,
+                    thumbnail_file: thumb_path_str,
+                    error: None,
+                    host: if should_upload {
+                        task.image_destination.clone()
+                    } else {
+                        String::new()
+                    },
+                    data_kind: sharex_uploaders::DataKind::Image,
+                    started: chrono::Local::now(),
+                    progress: None,
+                    upload_cancel: should_upload.then_some(cancel_flag),
+                    downloading: false,
+                    upload_result: None,
+                    image_preview: Some((preview, w, h)),
+                };
+                self.entries.update(|list| list.insert(0, entry.clone()));
+                if !should_upload {
+                    self.record_recent_task_from_entry(&entry);
+                }
+                self.history_items.update(|items| {
+                    items.insert(
+                        0,
+                        HistoryItem {
+                            id: id as i64,
+                            file_name: file_name.clone(),
+                            file_path: path_str.unwrap_or_default(),
+                            date_time: Some(sharex_history::now()),
+                            kind: "Image".to_owned(),
+                            ..HistoryItem::default()
+                        },
+                    );
+                });
+                self.main_view.set(MainView::Tasks);
+                self.status_line.set(match path {
+                    Some(ref p) => format!("Saved {w}×{h} → {}", p.display()),
+                    None => format!("Captured {w}×{h} to clipboard"),
+                });
+
+                let delete_after = flags.contains(AfterCaptureTasks::DeleteFile);
+                let path_to_delete = path.filter(|_| delete_after);
+                if should_upload {
+                    if flags.contains(AfterCaptureTasks::ShowBeforeUploadWindow) {
+                        crate::flow_capture_upload::open_before_upload_for_capture(
+                            *self,
+                            id,
+                            img,
+                            file_name,
+                            path_to_delete,
+                            task,
+                        );
+                        return;
+                    }
+                    let app_cfg = crate::store_settings::load_app_config();
+                    if let Some(limit) = crate::flow_upload_dialogs::large_file_limit(
+                        app_cfg.show_large_file_size_warning,
+                        self.binary_units.get_untracked(),
+                    ) {
+                        let est = u64::from(w) * u64::from(h) * 4;
+                        if est > limit && !crate::store_settings::headless() {
+                            crate::flow_upload_dialogs::open_large_file_confirm_capture(
+                                *self,
+                                id,
+                                Arc::new(img),
+                                file_name,
+                                path_to_delete,
+                                task,
+                            );
+                            return;
+                        }
+                    }
+                    self.dispatch_captured_image_upload(id, img, file_name, path_to_delete, task);
+                } else if delete_after && let Some(saved) = path_to_delete {
+                    let _ = std::fs::remove_file(saved);
+                }
+            }
+            Err(err) => {
+                self.status_line
+                    .set(format!("Capture save/clipboard error: {err}"));
+            }
+        }
+    }
+
+    pub fn dispatch_captured_image_upload(
+        &self,
+        id: u64,
+        img: RgbaImage,
+        file_name: String,
+        path_to_delete: Option<PathBuf>,
+        task: TaskSettings,
+    ) {
+        // The setting or system policy may have changed while a prompt was open.
+        if !self.ensure_upload_allowed() {
+            self.entries.update(|entries| {
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                    entry.task_status = TaskStatus::Stopped;
+                    entry.status = tr(m::UploadTask_OnUploadCompleted_Stopped).to_owned();
+                    entry.upload_cancel = None;
+                    entry.progress = None;
+                }
+            });
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.status_line
+                .set(format!("Queued capture upload: {file_name}"));
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let dests = Self::destinations_from_task(&task);
+        let cancel_flag = self
+            .entries
+            .with_untracked(|list| {
+                list.iter()
+                    .find(|e| e.id == id)
+                    .and_then(|e| e.upload_cancel.clone())
+            })
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let interaction = self.uploader_interaction();
+        let task_for_route = task.clone();
+        let job = blocking(move || -> anyhow::Result<sharex_uploaders::UploadResult> {
+            let mut encoded = Vec::new();
+            image::DynamicImage::ImageRgba8(img).write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )?;
+            let job = sharex_uploaders::Job {
+                cancel: cancel_flag,
+                ..Default::default()
+            };
+            let res = crate::uploaders_views::upload_routed(
+                &job,
+                &cfg,
+                &dests,
+                Some(&task_for_route),
+                sharex_uploaders::DataKind::Image,
+                Arc::from(encoded),
+                &file_name,
+                &interaction,
+            );
+            if let Some(p) = path_to_delete {
+                let _ = std::fs::remove_file(p);
+            }
+            Ok(res)
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(Ok(res)) => {
+                    store.apply_clipboard_and_after_upload(
+                        "Capture upload",
+                        res,
+                        &task,
+                        &cfg,
+                        Some(id),
+                    );
+                }
+                Ok(Err(err)) => {
+                    store.status_line.set(format!("Capture encode failed: {err}"));
+                }
+                Err(err) => {
+                    store.status_line.set(format!("Capture upload failed: {err}"));
+                }
+            }
+        });
+    }
+
+    fn schedule_capture_with_task(
+        &self,
+        task: TaskSettings,
+        action: impl FnOnce(TaskSettings) + 'static,
+    ) {
+        let delay = task.capture().screenshot_delay.max(0.0);
+        if task.use_default_capture_settings
+            && self.screenshot_delay_just_once.get_untracked()
+            && delay > 0.0
+        {
+            self.screenshot_delay.set(0.0);
+            self.persist_config();
+        }
+        let headless = crate::store_settings::headless();
+        if headless || delay <= 0.0 {
+            action(task);
+            return;
+        }
+        if let Ok(wait) = Duration::try_from_secs_f64(delay) {
+            spawn(async move {
+                timer(wait).await;
+                action(task);
+            });
+        } else {
+            action(task);
+        }
+    }
+
+    fn record_headless_capture_with_task(
+        &self,
+        label_prefix: &str,
+        dimensions: String,
+        task: &TaskSettings,
+    ) {
+        let flags = task.after_capture_job;
+        let copy = flags.contains(AfterCaptureTasks::CopyImageToClipboard);
+        let save = flags.contains(AfterCaptureTasks::SaveImageToFile);
+        let upload = flags.contains(AfterCaptureTasks::UploadImageToHost)
+            && !self.uploads_disabled_untracked();
+        let dest = if task.image_destination == "FileUploader" {
+            task.image_file_destination.as_str()
+        } else {
+            task.image_destination.as_str()
+        };
+        let id = self.next_id.get_untracked();
+        self.next_id.set(id + 1);
+        let entry = CaptureEntry {
+            id,
+            label: format!("{label_prefix} #{id}"),
+            dimensions,
+            status: tr(m::UploadTask_OnUploadCompleted_Done).to_owned(),
+            task_status: TaskStatus::Completed,
+            path: None,
+            url: None,
+            shortened_url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            thumbnail_file: None,
+            error: None,
+            host: String::new(),
+            data_kind: sharex_uploaders::DataKind::Image,
+            started: chrono::Local::now(),
+            progress: None,
+            upload_cancel: None,
+            downloading: false,
+            upload_result: None,
+            image_preview: None,
+        };
+        self.entries.update(|list| list.insert(0, entry));
+        self.main_view.set(MainView::Tasks);
+        let mut status = format!(
+            "Captured {label_prefix} #{id} (clipboard={copy}, file={save}, upload={upload}, dest={dest})"
+        );
+        if let Some(dir) = Self::custom_screenshots_dir(task) {
+            status.push_str(&format!(", dir={}", dir.display()));
+        }
+        self.status_line.set(status);
+    }
+
+    pub fn trigger_fullscreen_capture(&self) {
+        self.trigger_fullscreen_capture_with_task(self.default_task_settings());
+    }
+
+    pub fn trigger_fullscreen_capture_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            let headless = crate::store_settings::headless();
+            let desktop_shot = if headless {
+                Err(anyhow::anyhow!("headless mode"))
+            } else {
+                capture_service::capture_desktop_with_cursor(show_cursor)
+            };
+
+            match desktop_shot {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    store.record_captured_image_with_task(shot.image, "Fullscreen", task, true);
+                }
+                Err(_) => {
+                    store.record_headless_capture_with_task(
+                        "Fullscreen Capture",
+                        "Primary Monitor".to_owned(),
+                        &task,
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn capture_window(&self, handle: u64) {
+        self.capture_window_with_task(handle, self.default_task_settings());
+    }
+
+    pub fn capture_window_with_task(&self, handle: u64, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    "Window Capture",
+                    format!("Window 0x{handle:x}"),
+                    &task,
+                );
+                return;
+            }
+            let Some((window, client)) = sharex_capture::window_by_handle(handle) else {
+                store
+                    .status_line
+                    .set("Selected window is no longer available.".to_owned());
+                return;
+            };
+            let rect = if task.capture().capture_client_area {
+                client
+            } else {
+                window.bounds
+            };
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    if let Some(cropped) = shot.crop(rect) {
+                        store.record_captured_image_with_task(cropped, "Window", task, true);
+                    } else {
+                        store
+                            .status_line
+                            .set("Window is outside the captured screen.".to_owned());
+                    }
+                }
+                Err(err) => {
+                    store.status_line.set(format!("Window capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn capture_active_window_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    "Active Window Capture",
+                    "Active Window".to_owned(),
+                    &task,
+                );
+                return;
+            }
+            let Some((window, client)) = sharex_capture::active_window() else {
+                store.status_line.set("No active window found.".to_owned());
+                return;
+            };
+            let show_cursor = task.capture().show_cursor;
+            let rect = if task.capture().capture_client_area {
+                client
+            } else {
+                window.bounds
+            };
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    if let Some(cropped) = shot.crop(rect) {
+                        store.record_captured_image_with_task(cropped, "ActiveWindow", task, true);
+                    } else {
+                        store
+                            .status_line
+                            .set("Active window is outside the captured screen.".to_owned());
+                    }
+                }
+                Err(err) => {
+                    store
+                        .status_line
+                        .set(format!("Active window capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn capture_custom_window_with_task(&self, task: TaskSettings) {
+        let title = task.capture().capture_custom_window.clone();
+        if title.is_empty() {
+            self.status_line.set(
+                tr(m::UnableToFindAWindowWithSpecifiedWindowTitle).to_owned(),
+            );
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.record_headless_capture_with_task(
+                "Custom Window Capture",
+                title,
+                &task,
+            );
+            return;
+        }
+        match sharex_capture::find_window(&title) {
+            Some(handle) => self.capture_window_with_task(handle, task),
+            None => self.status_line.set(
+                tr(m::UnableToFindAWindowWithSpecifiedWindowTitle).to_owned(),
+            ),
+        }
+    }
+
+    pub fn capture_monitor(&self, index: usize) {
+        self.capture_monitor_with_task(index, self.default_task_settings());
+    }
+
+    pub fn capture_monitor_with_task(&self, index: usize, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    &format!("Monitor {} Capture", index + 1),
+                    format!("Monitor {}", index + 1),
+                    &task,
+                );
+                return;
+            }
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    let bounds = shot.monitors.get(index).map(|m| m.bounds);
+                    if let Some(cropped) = bounds.and_then(|r| shot.crop(r)) {
+                        store.record_captured_image_with_task(
+                            cropped,
+                            &format!("Monitor{}", index + 1),
+                            task,
+                            true,
+                        );
+                    } else {
+                        store
+                            .status_line
+                            .set("Selected monitor could not be captured.".to_owned());
+                    }
+                }
+                Err(err) => {
+                    store.status_line.set(format!("Monitor capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn capture_active_monitor_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    "Active Monitor Capture",
+                    "Active Monitor".to_owned(),
+                    &task,
+                );
+                return;
+            }
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    let cursor = shot.pointer();
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    let (x, y) = cursor.unwrap_or(shot.origin);
+                    let cropped = shot
+                        .monitor_at(x, y)
+                        .and_then(|m| shot.crop(m.bounds))
+                        .unwrap_or(shot.image);
+                    store.record_captured_image_with_task(cropped, "ActiveMonitor", task, true);
+                }
+                Err(err) => {
+                    store
+                        .status_line
+                        .set(format!("Active monitor capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn capture_custom_region_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        let r = task.capture().capture_custom_region;
+        let rect = PixelRect {
+            x: r.x,
+            y: r.y,
+            width: r.width.max(0) as u32,
+            height: r.height.max(0) as u32,
+        };
+        if rect.width == 0 || rect.height == 0 {
+            self.status_line.set("Custom region has zero size.".to_owned());
+            return;
+        }
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    "Custom Region Capture",
+                    format!("{}×{} at ({}, {})", rect.width, rect.height, rect.x, rect.y),
+                    &task,
+                );
+                return;
+            }
+            let show_cursor = task.capture().show_cursor;
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    if let Some(cropped) = shot.crop(rect) {
+                        store.record_captured_image_with_task(cropped, "CustomRegion", task, true);
+                    } else {
+                        store
+                            .status_line
+                            .set("Custom region is outside the captured screen.".to_owned());
+                    }
+                }
+                Err(err) => {
+                    store
+                        .status_line
+                        .set(format!("Custom region capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn capture_last_region(&self) {
+        self.capture_last_region_with_task(self.default_task_settings());
+    }
+
+    pub fn capture_last_region_with_task(&self, task: TaskSettings) {
+        let last = self.last_region.with(|slot| *slot.borrow());
+        let Some(rect) = last else {
+            self.open_region_capture_with_task(task);
+            return;
+        };
+        self.active_flyout.set(None);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            if crate::store_settings::headless() {
+                store.record_headless_capture_with_task(
+                    "Last Region Capture",
+                    format!("{}×{} at ({}, {})", rect.width, rect.height, rect.x, rect.y),
+                    &task,
+                );
+                return;
+            }
+            match capture_service::capture_desktop_with_cursor(show_cursor) {
+                Ok(mut shot) => {
+                    if show_cursor {
+                        capture_service::draw_cursor(&mut shot);
+                    }
+                    if let Some(cropped) = capture_service::crop_screenshot(&shot, rect) {
+                        store.record_captured_image_with_task(cropped, "Region", task, true);
+                    } else {
+                        store
+                            .status_line
+                            .set("Last region is outside the captured screen.".to_owned());
+                    }
+                }
+                Err(err) => {
+                    store
+                        .status_line
+                        .set(format!("Last region capture failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn open_region_capture(&self) {
+        self.open_region_capture_with_task(self.default_task_settings());
+    }
+
+    pub fn open_transparent_region_capture_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        self.region_select_callback.with(|c| {
+            c.borrow_mut().take();
+        });
+        let rc = &task.capture().region_capture_options;
+        let opts = RegionOverlayOptions {
+            select_only: false,
+            transparent_region: true,
+            enable_annotations: false,
+            multi_region_mode: rc.multi_region_mode,
+            show_magnifier: rc.show_magnifier,
+            show_info: rc.show_info,
+            show_fps: rc.show_fps,
+            show_screen_crosshair: rc.show_screen_crosshair,
+            show_center_crosshair: rc.show_center_crosshair,
+            magnifier_size: rc.magnifier_size.clamp(50, 500) as u32,
+            magnifier_pixel_count: rc.magnifier_pixel_count.clamp(3, 35) as u32,
+            editor_options: task.image_editor_options(),
+        };
+        self.region_options.set(opts);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            store.pending_task.with(|cell| *cell.borrow_mut() = Some(task));
+            store.region_backdrop.set(None);
+            store.pending_screenshot.replace(None);
+            store.region_open.set(true);
+            store.status_line.set(tr(m::MainMenuBuilder_RegionTransparent).to_owned());
+        });
+    }
+
+    /// Whether uploads are disabled by either `SystemOptions.DisableUpload` or the current `DisableUpload` setting (reactive).
+    pub fn uploads_disabled(&self) -> bool {
+        crate::debug_menu::disable_upload_policy() || self.disable_upload.get()
+    }
+
+    /// Untracked check for whether uploads are disabled by system policy or the current `DisableUpload` setting.
+    pub fn uploads_disabled_untracked(&self) -> bool {
+        crate::debug_menu::disable_upload_policy() || self.disable_upload.get_untracked()
+    }
+
+    /// Refusal message if uploads are currently disabled by system policy or user setting.
+    pub fn upload_refusal_untracked(&self) -> Option<&'static str> {
+        crate::debug_menu::upload_refusal_message(
+            crate::debug_menu::disable_upload_policy(),
+            self.disable_upload.get_untracked(),
+        )
+    }
+
+    /// Enforces `SystemOptions.DisableUpload` + `ApplicationConfig.DisableUpload` before dispatching any upload/URL action.
+    pub fn ensure_upload_allowed(&self) -> bool {
+        if let Some(msg) = self.upload_refusal_untracked() {
+            self.status_line.set(msg.to_owned());
+            return false;
+        }
+        true
+    }
+
+    pub fn test_image_upload(&self, as_file: bool) {
+        crate::debug_menu::run_test_image_upload(*self, as_file);
+    }
+
+    pub fn open_region_capture_with_task(&self, task: TaskSettings) {
+        // `SHAREX_PROFILE_STARTUP=1 RUST_LOG=info` traces hotkey to first overlay frame.
+        sharex_capture::profile::start("region capture: requested");
+        self.active_flyout.set(None);
+        self.region_select_callback.with(|c| {
+            c.borrow_mut().take();
+        });
+        let rc = &task.capture().region_capture_options;
+        let opts = RegionOverlayOptions {
+            select_only: false,
+            transparent_region: false,
+            enable_annotations: true,
+            multi_region_mode: rc.multi_region_mode,
+            show_magnifier: rc.show_magnifier,
+            show_info: rc.show_info,
+            show_fps: rc.show_fps,
+            show_screen_crosshair: rc.show_screen_crosshair,
+            show_center_crosshair: rc.show_center_crosshair,
+            magnifier_size: rc.magnifier_size.clamp(50, 500) as u32,
+            magnifier_pixel_count: rc.magnifier_pixel_count.clamp(3, 35) as u32,
+            editor_options: task.image_editor_options(),
+        };
+        self.region_options.set(opts);
+        let store = *self;
+        self.schedule_capture_with_task(task, move |task| {
+            let show_cursor = task.capture().show_cursor;
+            store.pending_task.with(|cell| *cell.borrow_mut() = Some(task));
+            if !crate::store_settings::headless()
+                && let Ok(shot) = capture_service::capture_desktop_with_cursor(show_cursor)
+            {
+                let w = shot.image.width();
+                let h = shot.image.height();
+                let scale = shot
+                    .monitors
+                    .first()
+                    .map(|m| m.pixels_per_point())
+                    .unwrap_or(1.0);
+                // One copy of the frame, shared by the overlay texture and the color sampler.
+                let raw = Arc::new(shot.image.as_raw().clone());
+                let image = ImageSrc::rgba(w, h, SharedRgba(Arc::clone(&raw)));
+                let bounds = shot.bounds();
+                let snap_rects = shot
+                    .windows
+                    .iter()
+                    .filter(|win| win.kind.is_window())
+                    .map(|win| win.bounds.offset(-bounds.x, -bounds.y))
+                    .collect();
+                let monitors = shot
+                    .monitors
+                    .iter()
+                    .map(|mon| mon.bounds.offset(-bounds.x, -bounds.y))
+                    .collect();
+                store.region_backdrop.set(Some(RegionBackdrop {
+                    image,
+                    pixel_width: w,
+                    pixel_height: h,
+                    scale,
+                    snap_rects,
+                    monitors,
+                    raw_rgba: raw,
+                }));
+                sharex_capture::profile::mark("region capture: backdrop ready");
+                store.pending_screenshot.replace(Some(shot));
+            } else {
+                store.region_backdrop.set(None);
+                store.pending_screenshot.replace(None);
+            }
+            store.region_open.set(true);
+            store.status_line.set(tr(m::MainMenuBuilder_Region).to_owned());
+        });
+    }
+
+    pub fn start_select_region(
+        &self,
+        on_selected: impl FnOnce(sharex_capture::PixelRect) + 'static,
+    ) {
+        self.active_flyout.set(None);
+        self.region_select_callback.with(|c| {
+            *c.borrow_mut() = Some(Box::new(on_selected));
+        });
+        let rc = &self.default_task_settings().capture().region_capture_options;
+        self.region_options.set(RegionOverlayOptions {
+            select_only: true,
+            transparent_region: false,
+            enable_annotations: false,
+            multi_region_mode: false,
+            show_magnifier: rc.show_magnifier,
+            show_info: rc.show_info,
+            show_fps: rc.show_fps,
+            show_screen_crosshair: rc.show_screen_crosshair,
+            show_center_crosshair: rc.show_center_crosshair,
+            magnifier_size: rc.magnifier_size.clamp(50, 500) as u32,
+            magnifier_pixel_count: rc.magnifier_pixel_count.clamp(3, 35) as u32,
+            editor_options: Default::default(),
+        });
+        if !crate::store_settings::headless()
+            && let Ok(shot) = capture_service::capture_desktop_with_cursor(false)
+        {
+            let w = shot.image.width();
+            let h = shot.image.height();
+            let scale = shot
+                .monitors
+                .first()
+                .map(|m| m.pixels_per_point())
+                .unwrap_or(1.0);
+            let raw = Arc::new(shot.image.as_raw().clone());
+            let image = ImageSrc::rgba(w, h, SharedRgba(Arc::clone(&raw)));
+            let bounds = shot.bounds();
+            let snap_rects = shot
+                .windows
+                .iter()
+                .filter(|win| win.kind.is_window())
+                .map(|win| win.bounds.offset(-bounds.x, -bounds.y))
+                .collect();
+            let monitors = shot
+                .monitors
+                .iter()
+                .map(|mon| mon.bounds.offset(-bounds.x, -bounds.y))
+                .collect();
+            self.region_backdrop.set(Some(RegionBackdrop {
+                image,
+                pixel_width: w,
+                pixel_height: h,
+                scale,
+                snap_rects,
+                monitors,
+                raw_rgba: raw,
+            }));
+            self.pending_screenshot.replace(Some(shot));
+        } else {
+            self.region_backdrop.set(None);
+            self.pending_screenshot.replace(None);
+        }
+        self.region_open.set(true);
+        self.status_line.set(tr(m::MainMenuBuilder_Region).to_owned());
+    }
+
+    pub fn record_region_capture(&self, sel: RegionSelection) {
+        self.region_open.set(false);
+        let scale = self
+            .region_backdrop
+            .with(|b| b.as_ref().map(|bg| bg.scale).unwrap_or(1.0));
+        let rect = sel.to_pixel_rect(scale);
+        if let Some(cb) = self.region_select_callback.with(|c| c.borrow_mut().take()) {
+            // The overlay starts at the screenshot's top left. Selection consumers
+            // use desktop coordinates, which may start left of or above (0, 0).
+            let desktop_rect = self.pending_screenshot.with(|slot| {
+                slot.as_ref().map_or(rect, |shot| rect.offset(shot.origin.0, shot.origin.1))
+            });
+            self.pending_screenshot.replace(None);
+            cb(desktop_rect);
+            return;
+        }
+        self.last_region.with(|slot| *slot.borrow_mut() = Some(rect));
+        let task = self
+            .pending_task
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(|| self.default_task_settings());
+
+        if let Some(cropped) = self
+            .pending_screenshot
+            .with(|slot| slot.as_ref().and_then(|shot| capture_service::crop_screenshot(shot, rect)))
+        {
+            self.pending_screenshot.replace(None);
+            self.record_captured_image_with_task(cropped, "Region", task, true);
+            return;
+        }
+        if !crate::store_settings::headless()
+            && let Ok(mut shot) =
+                capture_service::capture_desktop_with_cursor(task.capture().show_cursor)
+        {
+            if task.capture().show_cursor {
+                capture_service::draw_cursor(&mut shot);
+            }
+            if let Some(cropped) = capture_service::crop_screenshot(&shot, rect) {
+                self.pending_screenshot.replace(None);
+                self.record_captured_image_with_task(cropped, "Transparent", task, true);
+                return;
+            }
+        }
+
+        self.pending_screenshot.replace(None);
+        self.record_headless_capture_with_task(
+            "Region Capture",
+            format!("{}×{} at ({}, {})", rect.width, rect.height, rect.x, rect.y),
+            &task,
+        );
+    }
+
+    pub fn open_external_url(&self, url: &str) {
+        self.active_flyout.set(None);
+        if !crate::store_settings::headless() {
+            sharex_core::shell::open_url(url);
+        }
+        self.status_line.set(format!("Opened {url}"));
+    }
+
+    pub fn upload_file_path(&self, path: PathBuf, task: TaskSettings) {
+        self.upload_file_path_inner(path, task, true, true);
+    }
+
+    pub fn upload_file_path_skip_before_window(&self, path: PathBuf, task: TaskSettings) {
+        self.upload_file_path_inner(path, task, false, true);
+    }
+
+    pub fn upload_file_path_skip_large_warning(&self, path: PathBuf, task: TaskSettings) {
+        self.upload_file_path_inner(path, task, false, false);
+    }
+
+    fn upload_file_path_inner(
+        &self,
+        path: PathBuf,
+        task: TaskSettings,
+        check_before: bool,
+        check_large: bool,
+    ) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if check_before
+            && task
+                .after_capture_job
+                .contains(AfterCaptureTasks::ShowBeforeUploadWindow)
+        {
+            crate::flow_capture_upload::open_before_upload_for_file(*self, path, task);
+            return;
+        }
+        if check_large
+            && !crate::store_settings::headless()
+            && let Ok(meta) = std::fs::metadata(&path)
+        {
+            let cfg = crate::store_settings::load_app_config();
+            if let Some(limit) = crate::flow_upload_dialogs::large_file_limit(
+                cfg.show_large_file_size_warning,
+                self.binary_units.get_untracked(),
+            ) && meta.len() > limit
+            {
+                crate::flow_upload_dialogs::open_large_file_confirm_file(*self, path, task);
+                return;
+            }
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("upload.bin")
+            .to_owned();
+        let data_kind = if is_image_file(&path) {
+            sharex_uploaders::DataKind::Image
+        } else if sharex_core::files::is_text_file(&path) {
+            sharex_uploaders::DataKind::Text
+        } else {
+            sharex_uploaders::DataKind::File
+        };
+        let id = self.next_id.get_untracked();
+        self.next_id.set(id + 1);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entry = CaptureEntry {
+            id,
+            label: file_name.clone(),
+            dimensions: String::new(),
+            status: tr(m::UploadTask_DoUploadJob_Uploading).to_owned(),
+            task_status: TaskStatus::Working,
+            path: Some(path.to_string_lossy().into_owned()),
+            url: None,
+            shortened_url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            thumbnail_file: None,
+            error: None,
+            host: task.file_destination.clone(),
+            data_kind,
+            started: chrono::Local::now(),
+            progress: None,
+            upload_cancel: Some(cancel_flag.clone()),
+            downloading: false,
+            upload_result: None,
+            image_preview: None,
+        };
+        self.entries.update(|list| list.insert(0, entry));
+        self.main_view.set(MainView::Tasks);
+        if crate::store_settings::headless() {
+            self.status_line.set(format!("Queued file upload: {file_name}"));
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let dests = Self::destinations_from_task(&task);
+        let interaction = self.uploader_interaction();
+        let task_for_route = task.clone();
+        let job = blocking(move || -> anyhow::Result<sharex_uploaders::UploadResult> {
+            let bytes = std::fs::read(&path)?;
+            let job = sharex_uploaders::Job {
+                cancel: cancel_flag,
+                ..Default::default()
+            };
+            Ok(crate::uploaders_views::upload_routed(
+                &job,
+                &cfg,
+                &dests,
+                Some(&task_for_route),
+                data_kind,
+                Arc::from(bytes),
+                &file_name,
+                &interaction,
+            ))
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(Ok(result)) => {
+                    store.apply_clipboard_and_after_upload(
+                        "File upload",
+                        result,
+                        &task,
+                        &cfg,
+                        Some(id),
+                    );
+                }
+                Ok(Err(err)) => store.status_line.set(format!("Could not read file: {err}")),
+                Err(err) => store.status_line.set(format!("File upload error: {err}")),
+            }
+        });
+    }
+
+    pub fn upload_files_batch(&self, paths: Vec<PathBuf>, task: TaskSettings) {
+        let mut files = Vec::new();
+        for p in paths {
+            if p.is_file() {
+                files.push(p);
+            } else if p.is_dir()
+                && let Ok(read) = std::fs::read_dir(&p)
+            {
+                for entry in read.flatten() {
+                    let child = entry.path();
+                    if child.is_file() {
+                        files.push(child);
+                    }
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let app_cfg = crate::store_settings::load_app_config();
+        if files.len() > 10 && app_cfg.show_multi_upload_warning {
+            crate::flow_upload_dialogs::open_multi_upload_confirm(*self, files, task);
+            return;
+        }
+        for p in files {
+            self.upload_file_path(p, task.clone());
+        }
+    }
+
+    pub fn upload_folder_path(&self, folder: PathBuf, task: TaskSettings) {
+        self.upload_files_batch(vec![folder], task);
+    }
+
+    pub fn upload_text_value(&self, text_value: String, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if text_value.is_empty() {
+            return;
+        }
+        let id = self.next_id.get_untracked();
+        self.next_id.set(id + 1);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entry = CaptureEntry {
+            id,
+            label: "TextUpload.txt".to_owned(),
+            dimensions: format!("{} chars", text_value.chars().count()),
+            status: tr(m::UploadTask_DoUploadJob_Uploading).to_owned(),
+            task_status: TaskStatus::Working,
+            path: None,
+            url: None,
+            shortened_url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            thumbnail_file: None,
+            error: None,
+            host: task.text_destination.clone(),
+            data_kind: sharex_uploaders::DataKind::Text,
+            started: chrono::Local::now(),
+            progress: None,
+            upload_cancel: Some(cancel_flag.clone()),
+            downloading: false,
+            upload_result: None,
+            image_preview: None,
+        };
+        self.entries.update(|list| list.insert(0, entry));
+        self.main_view.set(MainView::Tasks);
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "Queued text upload ({} chars)",
+                text_value.chars().count()
+            ));
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let dests = Self::destinations_from_task(&task);
+        let bytes: Arc<[u8]> = Arc::from(text_value.into_bytes());
+        let interaction = self.uploader_interaction();
+        let task_for_route = task.clone();
+        let job = blocking(move || {
+            let job = sharex_uploaders::Job {
+                cancel: cancel_flag,
+                ..Default::default()
+            };
+            crate::uploaders_views::upload_routed(
+                &job,
+                &cfg,
+                &dests,
+                Some(&task_for_route),
+                sharex_uploaders::DataKind::Text,
+                bytes,
+                "TextUpload.txt",
+                &interaction,
+            )
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(res) => store.apply_clipboard_and_after_upload(
+                    "Text upload",
+                    res,
+                    &task,
+                    &cfg,
+                    Some(id),
+                ),
+                Err(err) => store.status_line.set(format!("Text upload failed: {err}")),
+            }
+        });
+    }
+
+    pub fn upload_url_value(&self, url: String, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.status_line.set(format!("Queued URL upload: {url}"));
+            return;
+        }
+        let store = *self;
+        let file_name = url
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.split(['?', '#']).next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("upload.bin")
+            .to_owned();
+        let dir = capture_service::screenshots_dir();
+        let job = blocking(move || -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(&dir)?;
+            let dest = sharex_core::task_helpers::unique_file_path(&dir.join(&file_name));
+            let mut resp = ureq::get(&url).call()?;
+            let bytes = resp.body_mut().read_to_vec()?;
+            std::fs::write(&dest, &bytes)?;
+            Ok(dest)
+        });
+        spawn(async move {
+            match job.await {
+                Ok(Ok(dest)) => store.upload_file_path(dest, task),
+                Ok(Err(err)) => store.show_download_failed(&task, &err.to_string()),
+                Err(err) => store.status_line.set(format!("URL upload error: {err}")),
+            }
+        });
+    }
+
+    /// GPUI `download_failed`: the localized "Download failed" text, shown as a task error.
+    fn show_download_failed(&self, task: &TaskSettings, err: &str) {
+        let msg = download_failed_text(err);
+        self.status_line.set(msg.replace('\n', " "));
+        crate::flow_diagnostics::show_task_error_toast(*self, &task.general(), &msg);
+    }
+
+    pub fn upload_dropped_paths(&self, paths: Vec<PathBuf>, links: Vec<String>) {
+        let mut sxcu_paths = Vec::new();
+        let mut upload_paths = Vec::new();
+        for p in paths {
+            if is_sxcu_path(&p) {
+                sxcu_paths.push(p);
+            } else {
+                upload_paths.push(p);
+            }
+        }
+        if let Some(first_sxcu) = sxcu_paths.into_iter().next() {
+            self.request_import_custom_uploader(&first_sxcu);
+        }
+        let task = self.default_task_settings();
+        if !upload_paths.is_empty() {
+            self.upload_files_batch(upload_paths, task.clone());
+        }
+        for link in links {
+            self.shorten_url_value(link, task.clone());
+        }
+    }
+
+    /// Reads a `.sxcu` file and opens the Yes/No/Cancel confirmation modal (`TaskHelpers.ImportCustomUploader`).
+    pub fn request_import_custom_uploader(&self, path: &std::path::Path) {
+        let parsed = std::fs::read_to_string(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|t| sharex_uploaders::CustomUploaderItem::from_json(&t));
+        match parsed {
+            Ok(item) => {
+                let label = custom_uploader_import_label(&item);
+                let destinations = custom_uploader_destinations_text(item.destination_type);
+                self.sxcu_import_pending.set(Some(SxcuImportPending {
+                    path: path.to_path_buf(),
+                    item,
+                    label,
+                    destinations,
+                }));
+            }
+            Err(err) => {
+                log::error!("importing custom uploader {} failed: {err:#}", path.display());
+                self.status_line
+                    .set(format!("Custom uploader import failed: {err}"));
+            }
+        }
+    }
+
+    /// Completes a pending `.sxcu` import: appends the uploader and optionally activates it for its destination types.
+    pub fn confirm_import_custom_uploader(&self, activate: bool) -> Option<usize> {
+        let pending = self.sxcu_import_pending.get_untracked()?;
+        self.sxcu_import_pending.set(None);
+        let dest = pending.item.destination_type;
+        let mut uploaders = crate::store_settings::load_uploaders();
+        uploaders.custom_uploaders_list.push(pending.item);
+        let index = uploaders.custom_uploaders_list.len() - 1;
+        let idx = index as i32;
+        if activate {
+            use sharex_uploaders::custom::CustomUploaderDestinationType as D;
+            if dest.contains(D::ImageUploader) {
+                uploaders.custom_image_uploader_selected = idx;
+            }
+            if dest.contains(D::TextUploader) {
+                uploaders.custom_text_uploader_selected = idx;
+            }
+            if dest.contains(D::FileUploader) {
+                uploaders.custom_file_uploader_selected = idx;
+            }
+            if dest.contains(D::URLShortener) {
+                uploaders.custom_url_shortener_selected = idx;
+            }
+            if dest.contains(D::URLSharingService) {
+                uploaders.custom_url_sharing_service_selected = idx;
+            }
+            crate::store_settings::update_app_config(move |cfg| {
+                if dest.contains(D::ImageUploader) {
+                    cfg.default_task_settings.image_destination = "CustomImageUploader".into();
+                }
+                if dest.contains(D::TextUploader) {
+                    cfg.default_task_settings.text_destination = "CustomTextUploader".into();
+                }
+                if dest.contains(D::FileUploader) {
+                    cfg.default_task_settings.file_destination = "CustomFileUploader".into();
+                }
+                if dest.contains(D::URLShortener) {
+                    cfg.default_task_settings.url_shortener_destination = "CustomURLShortener".into();
+                }
+                if dest.contains(D::URLSharingService) {
+                    cfg.default_task_settings.url_sharing_service_destination =
+                        "CustomURLSharingService".into();
+                }
+            });
+        }
+        crate::store_settings::save_uploaders(&uploaders);
+        log::info!(
+            "imported custom uploader #{index} (activate={activate}) from {}",
+            pending.path.display()
+        );
+        self.status_line
+            .set(format!("Imported custom uploader: {}", pending.label));
+        Some(index)
+    }
+
+    pub fn download_url_to_screenshots(&self, url: String) {
+        if crate::store_settings::headless() {
+            self.status_line.set(format!("Download URL: {url}"));
+            return;
+        }
+        let store = *self;
+        let dir = capture_service::screenshots_dir();
+        let file_name = url
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download.bin")
+            .split('?')
+            .next()
+            .unwrap_or("download.bin")
+            .to_owned();
+        let job = blocking(move || -> anyhow::Result<PathBuf> {
+            std::fs::create_dir_all(&dir)?;
+            let dest = dir.join(&file_name);
+            let mut resp = ureq::get(&url).call()?;
+            let bytes = resp.body_mut().read_to_vec()?;
+            std::fs::write(&dest, &bytes)?;
+            Ok(dest)
+        });
+        spawn(async move {
+            match job.await {
+                Ok(Ok(dest)) => {
+                    store.status_line.set(format!("Downloaded → {}", dest.display()));
+                }
+                Ok(Err(err)) => {
+                    let task = store.default_task_settings();
+                    store.show_download_failed(&task, &err.to_string());
+                }
+                Err(err) => store.status_line.set(format!("Download error: {err}")),
+            }
+        });
+    }
+
+    /// Adds a Working task row for a URL job (`UploadTask.CreateURLShortenerTask` and
+    /// `CreateShareURLTask` in GPUI: a named task with no file).
+    fn add_url_task_entry(&self, name: String, host: String) -> u64 {
+        let id = self.next_id.get_untracked();
+        self.next_id.set(id + 1);
+        let entry = CaptureEntry {
+            id,
+            label: name,
+            dimensions: String::new(),
+            status: tr(m::UploadTask_DoUploadJob_Uploading).to_owned(),
+            task_status: TaskStatus::Working,
+            path: None,
+            url: None,
+            shortened_url: None,
+            thumbnail_url: None,
+            deletion_url: None,
+            thumbnail_file: None,
+            error: None,
+            host,
+            data_kind: sharex_uploaders::DataKind::File,
+            started: chrono::Local::now(),
+            progress: None,
+            upload_cancel: None,
+            downloading: false,
+            upload_result: None,
+            image_preview: None,
+        };
+        self.entries.update(|list| list.insert(0, entry));
+        self.main_view.set(MainView::Tasks);
+        id
+    }
+
+    fn fail_url_task_entry(&self, id: u64, msg: &str) {
+        self.entries.update(|list| {
+            if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                e.task_status = TaskStatus::Failed;
+                e.status = tr(m::TaskManager_task_UploadCompleted_Error).to_owned();
+                e.error = Some(msg.to_owned());
+            }
+        });
+    }
+
+    pub fn shorten_url_value(&self, url: String, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if url.trim().is_empty() {
+            self.status_line
+                .set(tr(m::UploadTask_ThreadDoWork_URL_is_empty_).to_owned());
+            return;
+        }
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        let dests = Self::destinations_from_task(&task);
+        let name = shorten_task_name(&sharex_uploaders::shortener_name(&dests));
+        let id = self.add_url_task_entry(name, task.url_shortener_destination.clone());
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "Shorten URL ({}): {url}",
+                task.url_shortener_destination
+            ));
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let interaction = self.uploader_interaction();
+        let job = blocking(move || {
+            let job = sharex_uploaders::Job::default();
+            sharex_uploaders::shorten_url(&job, &cfg, &dests, &url, &interaction)
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(res) => store.apply_clipboard_and_after_upload(
+                    "URL shortened",
+                    res,
+                    &task,
+                    &cfg,
+                    Some(id),
+                ),
+                Err(err) => {
+                    store.fail_url_task_entry(id, &err.to_string());
+                    store.status_line.set(format!("URL shorten failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn share_url_value(&self, url: String, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if url.trim().is_empty() {
+            self.status_line
+                .set(tr(m::UploadTask_ThreadDoWork_URL_is_empty_).to_owned());
+            return;
+        }
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        let service = task.url_sharing_service_destination.clone();
+        let name = share_task_name(&sharex_uploaders::sharing_service_name(&service));
+        let id = self.add_url_task_entry(name, service.clone());
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "Share URL ({}): {url}",
+                task.url_sharing_service_destination
+            ));
+            return;
+        }
+        if let Some(link) = sharex_uploaders::services::simple_share_url(&service, &url) {
+            sharex_core::shell::open_url(&link);
+            self.entries.update(|list| {
+                if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                    e.task_status = TaskStatus::Completed;
+                    e.status = tr(m::UploadTask_OnUploadCompleted_Done).to_owned();
+                    e.url = Some(url.clone());
+                }
+            });
+            self.status_line.set(format!("Shared URL via {service}"));
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let interaction = self.uploader_interaction();
+        let job = blocking(move || {
+            let job = sharex_uploaders::Job::default();
+            sharex_uploaders::share_url(&job, &cfg, &service, &url, &interaction)
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(res) => store.apply_clipboard_and_after_upload(
+                    "URL shared",
+                    res,
+                    &task,
+                    &cfg,
+                    Some(id),
+                ),
+                Err(err) => {
+                    store.fail_url_task_entry(id, &err.to_string());
+                    store.status_line.set(format!("URL share failed: {err}"));
+                }
+            }
+        });
+    }
+
+    pub fn delete_remote_s3_object(&self, url: String) {
+        if crate::store_settings::headless() {
+            self.status_line.set(tr(m::MainWindow_RemoteDeleteSucceeded).to_owned());
+            return;
+        }
+        let store = *self;
+        let uploaders = crate::uploaders_views::load_uploaders_config();
+        let settings = uploaders.amazon_s3_settings.clone();
+        let job = blocking(move || {
+            let Some(key) = sharex_uploaders::s3::try_get_object_key(&settings, &url) else {
+                return false;
+            };
+            let job = sharex_uploaders::Job::default();
+            sharex_uploaders::s3::delete_object(&job, &settings, &key).is_ok()
+        });
+        spawn(async move {
+            let ok = matches!(job.await, Ok(true));
+            store.status_line.set(
+                tr(if ok {
+                    m::MainWindow_RemoteDeleteSucceeded
+                } else {
+                    m::MainWindow_RemoteDeleteFailed
+                })
+                .to_owned(),
+            );
+        });
+    }
+
+    pub fn upload_file_dialog(&self) {
+        self.upload_file_dialog_with_task(self.default_task_settings());
+    }
+
+    pub fn upload_file_dialog_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "{}: {}",
+                tr(m::MainMenuBuilder_UploadFile),
+                task.file_destination
+            ));
+            return;
+        }
+        let store = *self;
+        let picked = pick_paths(
+            OpenDialog::files()
+                .multiple(true)
+                .title(upload_dialog_title(tr(m::UploadManager_UploadFile_File_upload))),
+        );
+        spawn(async move {
+            let Ok(Some(paths)) = picked.await else { return };
+            store.upload_files_batch(paths, task);
+        });
+    }
+
+    pub fn upload_clipboard_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "{}: {}, {}",
+                tr(m::MainMenuBuilder_UploadClipboard),
+                task.text_destination,
+                task.image_destination
+            ));
+            return;
+        }
+        let Ok(mut cb) = arboard::Clipboard::new() else {
+            self.status_line.set("Failed to open clipboard.".to_owned());
+            return;
+        };
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let dests = Self::destinations_from_task(&task);
+        if let Ok(txt) = cb.get_text()
+            && !txt.trim().is_empty()
+        {
+            let store = *self;
+            let bytes: Arc<[u8]> = Arc::from(txt.into_bytes());
+            let interaction = self.uploader_interaction();
+            let task_for_route = task.clone();
+            let job = blocking(move || {
+                let job = sharex_uploaders::Job::default();
+                crate::uploaders_views::upload_routed(
+                    &job,
+                    &cfg,
+                    &dests,
+                    Some(&task_for_route),
+                    sharex_uploaders::DataKind::Text,
+                    bytes,
+                    "clipboard.txt",
+                    &interaction,
+                )
+            });
+            spawn(async move {
+                let cfg = crate::uploaders_views::load_uploaders_config();
+                match job.await {
+                    Ok(res) => store.apply_clipboard_and_after_upload(
+                        "Clipboard text upload",
+                        res,
+                        &task,
+                        &cfg,
+                        None,
+                    ),
+                    Err(err) => store.status_line.set(format!("Clipboard upload failed: {err}")),
+                }
+            });
+            return;
+        }
+        if let Ok(img) = cb.get_image()
+            && let Some(rgba) =
+                RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+        {
+            let store = *self;
+            let interaction = self.uploader_interaction();
+            let task_for_route = task.clone();
+            let job = blocking(move || -> anyhow::Result<sharex_uploaders::UploadResult> {
+                let mut encoded = Vec::new();
+                image::DynamicImage::ImageRgba8(rgba).write_to(
+                    &mut std::io::Cursor::new(&mut encoded),
+                    image::ImageFormat::Png,
+                )?;
+                let job = sharex_uploaders::Job::default();
+                Ok(crate::uploaders_views::upload_routed(
+                    &job,
+                    &cfg,
+                    &dests,
+                    Some(&task_for_route),
+                    sharex_uploaders::DataKind::Image,
+                    Arc::from(encoded),
+                    "clipboard.png",
+                    &interaction,
+                ))
+            });
+            spawn(async move {
+                let cfg = crate::uploaders_views::load_uploaders_config();
+                match job.await {
+                    Ok(Ok(res)) => store.apply_clipboard_and_after_upload(
+                        "Clipboard image upload",
+                        res,
+                        &task,
+                        &cfg,
+                        None,
+                    ),
+                    Ok(Err(err)) => store.status_line.set(format!("Clipboard image encode failed: {err}")),
+                    Err(err) => store.status_line.set(format!("Clipboard upload failed: {err}")),
+                }
+            });
+            return;
+        }
+        self.status_line.set("Clipboard has no text or image to upload.".to_owned());
+    }
+
+    pub fn shorten_clipboard_url_with_task(&self, task: TaskSettings) {
+        self.active_flyout.set(None);
+        if !self.ensure_upload_allowed() {
+            return;
+        }
+        if crate::store_settings::headless() {
+            self.status_line.set(format!(
+                "{}: {}",
+                tr(m::MainMenuBuilder_ShortenUrl),
+                task.url_shortener_destination
+            ));
+            return;
+        }
+        let url = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .unwrap_or_default();
+        let trimmed = url.trim().to_owned();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            self.status_line
+                .set("Clipboard does not contain an http(s) URL to shorten.".to_owned());
+            return;
+        }
+        let store = *self;
+        let cfg = crate::uploaders_views::load_uploaders_config();
+        let dests = Self::destinations_from_task(&task);
+        let interaction = self.uploader_interaction();
+        let job = blocking(move || {
+            let job = sharex_uploaders::Job::default();
+            sharex_uploaders::shorten_url(&job, &cfg, &dests, &trimmed, &interaction)
+        });
+        spawn(async move {
+            let cfg = crate::uploaders_views::load_uploaders_config();
+            match job.await {
+                Ok(res) => store.apply_clipboard_and_after_upload("URL shortened", res, &task, &cfg, None),
+                Err(err) => store.status_line.set(format!("URL shorten failed: {err}")),
+            }
+        });
+    }
+
+    pub fn toggle_history_favorite(&self, id: i64) {
+        let mut updated_item = None;
+        self.history_items.update(|items| {
+            if let Some(item) = items.iter_mut().find(|i| i.id == id) {
+                let next = !item.favorite();
+                item.set_favorite(next);
+                updated_item = Some(item.clone());
+            }
+        });
+        if let Some(item) = updated_item
+            && !crate::store_settings::headless()
+        {
+            capture_service::set_history_favorite(&item);
+        }
+    }
+
+    pub fn delete_history_item(&self, id: i64) {
+        self.history_items
+            .update(|items| items.retain(|i| i.id != id));
+        if !crate::store_settings::headless() {
+            capture_service::delete_history_item(id);
+        }
+    }
+
+    pub fn history_services(&self) -> sharex_nsh_history::HistoryServices {
+        let store = *self;
+        sharex_nsh_history::HistoryServices {
+            upload_file: Some(std::rc::Rc::new(move |path, _| {
+                store.upload_file_path(PathBuf::from(path), store.default_task_settings());
+            })),
+            edit_image: Some(std::rc::Rc::new(move |path, _| {
+                store.open_editor_from_file(std::path::Path::new(path));
+            })),
+            edit_image_in_photo_editor: Some(std::rc::Rc::new(move |path, _| {
+                store.open_photo_editor_from_file(std::path::Path::new(path));
+            })),
+            trim_video: Some(std::rc::Rc::new(move |path, _| {
+                store.tools.video_trimmer_initial_file.set(Some(PathBuf::from(path)));
+                store.open_tool(ActiveTool::VideoTrimmer);
+            })),
+            trim_animated_gif: Some(std::rc::Rc::new(move |path, _| {
+                store.tools.gif_trimmer_initial_file.set(Some(PathBuf::from(path)));
+                store.open_tool(ActiveTool::AnimatedGifTrimmer);
+            })),
+            pin_to_screen: Some(std::rc::Rc::new(move |path, _| {
+                crate::flow_quick_actions::pin_file(store, std::path::Path::new(path));
+            })),
+            analyze_image: Some(std::rc::Rc::new(move |path, _| {
+                store.tools.analyze_image_initial_file.set(Some(PathBuf::from(path)));
+                store.open_tool(ActiveTool::AnalyzeImage);
+            })),
+            show_images: Some(std::rc::Rc::new(move |imgs, selected_id| {
+                if let Some(target) = imgs
+                    .iter()
+                    .find(|i| i.id == selected_id)
+                    .or_else(|| imgs.first())
+                {
+                    store.tools.image_viewer_initial_file.set(Some(PathBuf::from(&target.file_path)));
+                    store.open_tool(ActiveTool::ImageViewer);
+                }
+            })),
+            open_file: Some(std::rc::Rc::new(move |path| {
+                crate::flow_diagnostics::open_existing_file(store, std::path::Path::new(path));
+            })),
+            share_stats_snapshot: Some(std::rc::Rc::new(move |img| {
+                store.record_captured_image_with_task(
+                    img,
+                    "Stats",
+                    store.default_task_settings(),
+                    false,
+                );
+            })),
+            on_import: Some(std::rc::Rc::new(move |mut imported| {
+                if !crate::store_settings::headless() {
+                    capture_service::append_history_items(&mut imported);
+                } else {
+                    let mut next_id = store
+                        .history_items
+                        .with(|all| all.iter().map(|i| i.id).max().unwrap_or(0))
+                        + 1;
+                    for it in &mut imported {
+                        if it.id == 0 {
+                            it.id = next_id;
+                            next_id += 1;
+                        }
+                    }
+                }
+                store.history_items.update(|items| {
+                    for it in imported.into_iter().rev() {
+                        items.insert(0, it);
+                    }
+                });
+            })),
+            on_update_item: Some(std::rc::Rc::new(move |updated| {
+                store.history_items.update(|items| {
+                    if let Some(slot) = items.iter_mut().find(|i| i.id == updated.id) {
+                        *slot = updated.clone();
+                    }
+                });
+                if !crate::store_settings::headless() {
+                    capture_service::set_history_favorite(&updated);
+                }
+            })),
+            on_delete_items: Some(std::rc::Rc::new(move |ids, delete_files| {
+                let paths: Vec<String> = store.history_items.with(|items| {
+                    items
+                        .iter()
+                        .filter(|i| ids.contains(&i.id))
+                        .map(|i| i.file_path.clone())
+                        .collect()
+                });
+                store
+                    .history_items
+                    .update(|items| items.retain(|i| !ids.contains(&i.id)));
+                if !crate::store_settings::headless() {
+                    capture_service::delete_history_items_with_files(&ids, &paths, delete_files);
+                }
+            })),
+            on_save_history_settings: Some(std::rc::Rc::new(move |h| {
+                store.history_settings.set(h.clone());
+                crate::store_settings::update_app_config(move |cfg| {
+                    cfg.history_settings = h;
+                });
+            })),
+            on_save_image_settings: Some(std::rc::Rc::new(move |ih| {
+                store.image_history_settings.set(ih.clone());
+                crate::store_settings::update_app_config(move |cfg| {
+                    cfg.image_history_settings = ih;
+                });
+            })),
+            on_open_stats_tab: Some(std::rc::Rc::new(move || {
+                store.open_view(MainView::Stats);
+            })),
+            load_error: Some(store.history_load_error),
+        }
+    }
+
+    pub fn open_screenshots_folder(&self) {
+        self.open_screenshots_folder_for(&self.default_task_settings());
+    }
+
+    pub fn open_screenshots_folder_for(&self, task: &TaskSettings) {
+        self.active_flyout.set(None);
+        let dir = Self::custom_screenshots_dir(task).unwrap_or_else(capture_service::screenshots_dir);
+        if !crate::store_settings::headless() {
+            let _ = std::fs::create_dir_all(&dir);
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        }
+        self.status_line.set(format!("Opened {}", dir.display()));
+    }
+
+    pub fn trigger_restart_fx_preview(&self) {
+        self.about_open.set(false);
+        self.active_flyout.set(None);
+        self.status_line
+            .set(tr(m::AboutWindow_PreviewUpdateEffect).to_owned());
+        crate::update_fx::play_restart_sweep(
+            *self,
+            tr(m::UpdateMessageWindow_RestartToUpdate),
+            || {},
+        );
+    }
+
+    pub fn check_updates(&self) {
+        if crate::store_settings::headless() {
+            self.update_status.set(tr(m::AboutWindow_UpToDate).to_owned());
+            return;
+        }
+        self.update_status
+            .set(tr(m::AboutWindow_CheckingForUpdates).to_owned());
+        let cfg = self.load_app_config();
+        match updater_service::check_for_update(&cfg) {
+            updater_service::UpdateStatus::Available(release) => {
+                let ver = release.tag_name.clone();
+                self.available_update.with(|cell| {
+                    *cell.borrow_mut() = Some(release);
+                });
+                self.staged_update.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                self.update_ready_version.set(Some(ver));
+                self.update_status
+                    .set(tr(m::AboutWindow_NewVersionAvailable).to_owned());
+                self.update_dialog_open.set(true);
+            }
+            updater_service::UpdateStatus::UpToDate | updater_service::UpdateStatus::Disabled => {
+                self.available_update.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                self.staged_update.with(|cell| {
+                    *cell.borrow_mut() = None;
+                });
+                self.update_ready_version.set(None);
+                self.update_status
+                    .set(tr(m::AboutWindow_UpToDate).to_owned());
+            }
+            updater_service::UpdateStatus::Failed(_) => {
+                self.update_status
+                    .set(tr(m::AboutWindow_UpdateCheckFailed).to_owned());
+            }
+        }
+    }
+
+    pub fn is_screen_recording_active(&self) -> bool {
+        let st = self.screen_record_window.get_untracked();
+        st.open
+            && (st.encoding
+                || matches!(
+                    st.status,
+                    crate::screen_recording::ScreenRecordingStatus::Working
+                        | crate::screen_recording::ScreenRecordingStatus::Paused
+                        | crate::screen_recording::ScreenRecordingStatus::Waiting
+                ))
+    }
+
+    pub fn request_quit(&self) {
+        if self.is_screen_recording_active() {
+            self.recording_exit_confirm_open.set(true);
+            return;
+        }
+        self.force_quit();
+    }
+
+    pub fn force_quit(&self) {
+        self.recording_exit_confirm_open.set(false);
+        if !crate::store_settings::headless() {
+            nsh_core::element::desktop::quit();
+        }
+    }
+
+    pub fn open_update_release_page(&self) {
+        let url = self
+            .available_update
+            .with(|cell| cell.borrow().as_ref().map(|r| r.page_url()));
+        if let Some(url) = url {
+            self.open_external_url(&url);
+        }
+    }
+
+    pub fn install_and_restart_update(&self) {
+        let release = self.available_update.with(|cell| cell.borrow().clone());
+        let Some(release) = release else { return };
+        let cfg = self.load_app_config();
+        let staged = match self.staged_update.with(|cell| cell.borrow().clone()) {
+            Some(existing) if existing.tag == release.tag_name => Ok(Some(existing)),
+            _ => {
+                self.update_status
+                    .set(format!("Staging {}...", release.tag_name));
+                updater_service::stage_release(&cfg, &release)
+            }
+        };
+        match staged {
+            Ok(Some(staged)) => {
+                self.staged_update.with(|cell| {
+                    *cell.borrow_mut() = Some(staged.clone());
+                });
+                self.about_open.set(false);
+                self.update_dialog_open.set(false);
+                let store = *self;
+                let staged_apply = staged.clone();
+                crate::update_fx::play_restart_sweep(
+                    store,
+                    tr(m::UpdateMessageWindow_RestartToUpdate),
+                    move || {
+                        if let Err(err) = updater_service::apply_staged(&staged_apply) {
+                            store.update_status.set(format!("Update install failed: {err}"));
+                        }
+                    },
+                );
+            }
+            Ok(None) => {
+                self.open_external_url(&release.page_url());
+            }
+            Err(err) => {
+                self.update_status.set(format!("Update install failed: {err}"));
+            }
+        }
+    }
+
+    pub(crate) fn load_app_config(&self) -> ApplicationConfig {
+        let dir = capture_service::history_db_path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None)
+    }
+}
+
+/// Title of the upload file and folder pickers (GPUI `upload_jobs.rs`).
+pub(crate) fn upload_dialog_title(label: &str) -> String {
+    format!("ShareX - {label}")
+}
+
+/// Task name of a URL shortening job.
+pub(crate) fn shorten_task_name(service: &str) -> String {
+    tr(m::UploadTask_CreateURLShortenerTask_Shorten_URL___0__).replace("{0}", service)
+}
+
+/// Task name of a URL sharing job.
+pub(crate) fn share_task_name(service: &str) -> String {
+    tr(m::UploadTask_CreateShareURLTask_Share_URL___0__).replace("{0}", service)
+}
+
+/// Error text of a failed download (GPUI `download_failed`).
+pub(crate) fn download_failed_text(err: &str) -> String {
+    tr(m::UploadManager_DownloadAndUploadFile_Download_failed).replace("{0}", err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sharex_core::settings::TaskSettingsCapture;
+
+    #[test]
+    fn pending_capture_prompts_recheck_upload_permission() {
+        #[component]
+        fn PendingCaptureProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            for large in [false, true] {
+                store.disable_upload.set(false);
+                let task = TaskSettings::default();
+                store.record_headless_capture_with_task("test", "1x1".into(), &task);
+                store.entries.update(|rows| rows[0].task_status = TaskStatus::Working);
+                let id = store.entries.with_untracked(|rows| rows[0].id);
+                let img = RgbaImage::new(1, 1);
+                if large {
+                    crate::flow_upload_dialogs::open_large_file_confirm_capture(
+                        store, id, Arc::new(img), "test.png".into(), None, task,
+                    );
+                    crate::debug_menu::with_disable_upload_policy_for_test(true, || {
+                        crate::flow_upload_dialogs::finish_confirmation(store, true);
+                    });
+                    assert!(!store.flow.confirm_open.get_untracked());
+                } else {
+                    crate::flow_capture_upload::open_before_upload_for_capture(
+                        store, id, img, "test.png".into(), None, task,
+                    );
+                    let pending = store.flow.before_upload_slot.get_untracked().unwrap();
+                    store.disable_upload.set(true);
+                    crate::flow_capture_upload::confirm_before_upload(store, pending);
+                    assert!(!store.flow.before_upload_open.get_untracked());
+                }
+                assert!(store.entries.with_untracked(|rows| rows[0].task_status == TaskStatus::Stopped));
+                assert!(!store.status_line.get_untracked().starts_with("Queued"));
+            }
+            text("pending-capture-ok")
+        }
+
+        crate::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<PendingCaptureProbe>(),
+        )).unwrap();
+        app.wait_for("pending-capture-ok").unwrap();
+    }
+
+    #[test]
+    fn upload_task_texts_match_gpui() {
+        assert_eq!(upload_dialog_title("File upload"), "ShareX - File upload");
+        assert_eq!(shorten_task_name("is.gd"), "Shorten URL (is.gd)");
+        assert_eq!(share_task_name("Twitter"), "Share URL (Twitter)");
+        assert_eq!(download_failed_text("404"), "Download failed:\n404");
+    }
+
+    /// GPUI `jobs.rs`: toggling the hotkeys shows a "ShareX" tip, when the task shows notifications.
+    #[test]
+    fn toggling_hotkeys_shows_a_tip_only_when_the_task_shows_notifications() {
+        use std::sync::Mutex;
+
+        static SEEN: Mutex<Vec<(bool, String)>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn ToggleProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let mut quiet = TaskSettings::default().general();
+            quiet.show_toast_notification_after_task_completed = false;
+            store.toggle_disable_hotkeys_with(&quiet);
+            let mut seen = vec![(store.flow.toast_open.get_untracked(), String::new())];
+            let mut loud = TaskSettings::default().general();
+            loud.show_toast_notification_after_task_completed = true;
+            store.toggle_disable_hotkeys_with(&loud);
+            let session = store.flow.toast_slot.get_untracked();
+            seen.push((
+                store.flow.toast_open.get_untracked(),
+                session.map(|s| format!("{}|{}", s.title, s.text)).unwrap_or_default(),
+            ));
+            *SEEN.lock().unwrap() = seen;
+            text("toggle-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<ToggleProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("toggle-probe-ready").unwrap();
+        drop(app);
+        let seen = SEEN.lock().unwrap().clone();
+        assert!(!seen[0].0, "no tip when the task hides notifications");
+        // The second toggle puts the hotkeys back on.
+        assert!(seen[1].0);
+        assert_eq!(seen[1].1, format!("ShareX|{}", tr(m::TaskHelpers_ToggleHotkeys_Hotkeys_enabled_)));
+    }
+
+    #[test]
+    fn shorten_and_share_url_add_a_named_task_row() {
+        use std::sync::Mutex;
+
+        static ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn UrlTaskProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let task = TaskSettings {
+                url_shortener_destination: "BITLY".to_owned(),
+                ..TaskSettings::default()
+            };
+            store.shorten_url_value("https://example.com".to_owned(), task.clone());
+            store.share_url_value("https://example.com".to_owned(), task);
+            *ROWS.lock().unwrap() =
+                store.entries.get_untracked().iter().map(|e| e.label.clone()).collect();
+            text("url-task-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<UrlTaskProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("url-task-probe-ready").unwrap();
+        drop(app);
+        let rows = ROWS.lock().unwrap().clone();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].starts_with("Share URL ("), "{rows:?}");
+        assert!(rows[1].starts_with("Shorten URL ("), "{rows:?}");
+    }
+
+    #[test]
+    fn hotkey_task_settings_overrides_win_over_defaults() {
+        let mut defaults = TaskSettings::default();
+        defaults.after_capture_job = AfterCaptureTasks::SaveImageToFile;
+        defaults.image_destination = "Imgur".to_owned();
+
+        let mut custom = TaskSettings::for_job(HotkeyType::RectangleRegion);
+        custom.use_default_after_capture_job = false;
+        custom.after_capture_job =
+            AfterCaptureTasks::CopyImageToClipboard | AfterCaptureTasks::UploadImageToHost;
+        custom.use_default_after_upload_job = false;
+        custom.after_upload_job = AfterUploadTasks::UseURLShortener | AfterUploadTasks::OpenURL;
+        custom.use_default_destinations = false;
+        custom.image_destination = "Flickr".to_owned();
+        custom.override_screenshots_folder = true;
+        custom.screenshots_folder = "/tmp/custom-shots".to_owned();
+        custom.use_default_capture_settings = false;
+        custom.capture_settings = Some(TaskSettingsCapture {
+            show_cursor: false,
+            screenshot_delay: 3.0,
+            ..Default::default()
+        });
+
+        let resolved = custom.resolved(&defaults);
+        assert_eq!(resolved.after_capture_job, custom.after_capture_job);
+        assert_eq!(resolved.after_upload_job, custom.after_upload_job);
+        assert_eq!(AppStore::destinations_from_task(&resolved).image, "Flickr");
+        assert_eq!(
+            AppStore::custom_screenshots_dir(&resolved),
+            Some(PathBuf::from("/tmp/custom-shots"))
+        );
+        assert!(!resolved.capture().show_cursor);
+        assert!((resolved.capture().screenshot_delay - 3.0).abs() < 1e-6);
+
+        let inherited = TaskSettings::for_job(HotkeyType::PrintScreen).resolved(&defaults);
+        assert_eq!(inherited.after_capture_job, AfterCaptureTasks::SaveImageToFile);
+        assert_eq!(AppStore::destinations_from_task(&inherited).image, "Imgur");
+        assert_eq!(AppStore::custom_screenshots_dir(&inherited), None);
+    }
+
+    #[test]
+    fn editors_open_real_captured_and_loaded_images_instead_of_blank_960x540() {
+        use std::sync::Mutex;
+
+        static RESULTS: Mutex<Vec<((u32, u32), [u8; 4])>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn EditorProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let mut out = Vec::new();
+
+            // 1. AfterCaptureTasks::AnnotateImage opens EditorSession with real captured pixels.
+            let img_a = RgbaImage::from_pixel(137, 89, image::Rgba([44, 155, 222, 255]));
+            let mut t1 = TaskSettings::default();
+            t1.after_capture_job = AfterCaptureTasks::AnnotateImage;
+            store.record_captured_image_with_task(img_a, "Region", t1, true);
+            assert!(store.editor_open.get_untracked());
+            let (_, w1, h1) = store.editor_rendered.get_untracked().unwrap();
+            let px1 = store.editor_session.with(|c| {
+                c.borrow_mut().as_mut().unwrap().flatten().get_pixel(10, 10).0
+            });
+            out.push(((w1, h1), px1));
+
+            // 2. AfterCaptureTasks::OpenInPhotoEditor opens PhotoSession with real pixels.
+            let img_b = RgbaImage::from_pixel(191, 73, image::Rgba([210, 80, 40, 255]));
+            let mut t2 = TaskSettings::default();
+            t2.after_capture_job = AfterCaptureTasks::OpenInPhotoEditor;
+            store.record_captured_image_with_task(img_b, "Window", t2, true);
+            assert!(store.photo_open.get_untracked());
+            let (_, w2, h2) = store.photo_rendered.get_untracked().unwrap();
+            let px2 = store.photo_session.with(|c| {
+                c.borrow().as_ref().unwrap().flatten_rgba().get_pixel(5, 5).0
+            });
+            out.push(((w2, h2), px2));
+
+            // 3. save_edited_image closes both editors and does not re-open them.
+            let edited = RgbaImage::from_pixel(80, 50, image::Rgba([9, 88, 77, 255]));
+            store.save_edited_image(edited);
+            assert!(!store.editor_open.get_untracked());
+            assert!(!store.photo_open.get_untracked());
+
+            // 4. open_photo_editor_from_file loads real pixels from PNG, and open_editor_sample /
+            //    open_photo_editor pick up the latest captured/loaded image instead of blank 960x540.
+            let png_path = std::env::temp_dir().join(format!(
+                "sharex-nsh-slice4-probe-{}.png",
+                std::process::id()
+            ));
+            let disk_img = RgbaImage::from_pixel(64, 48, image::Rgba([15, 200, 90, 255]));
+            image::DynamicImage::ImageRgba8(disk_img)
+                .save(&png_path)
+                .unwrap();
+            store.open_photo_editor_from_file(&png_path);
+            let _ = std::fs::remove_file(&png_path);
+            let (_, w3, h3) = store.photo_rendered.get_untracked().unwrap();
+            let px3 = store.photo_session.with(|c| {
+                c.borrow().as_ref().unwrap().flatten_rgba().get_pixel(4, 4).0
+            });
+            out.push(((w3, h3), px3));
+
+            store.open_editor_sample();
+            let (_, w4, h4) = store.editor_rendered.get_untracked().unwrap();
+            let px4 = store.editor_session.with(|c| {
+                c.borrow_mut().as_mut().unwrap().flatten().get_pixel(4, 4).0
+            });
+            out.push(((w4, h4), px4));
+
+            store.open_editor_start_screen();
+            assert!(
+                store
+                    .editor_session
+                    .with(|c| c.borrow().as_ref().unwrap().config.show_start_screen)
+            );
+            store.open_editor_beautifier(None);
+            assert!(
+                store
+                    .editor_session
+                    .with(|c| c.borrow().as_ref().unwrap().background_open)
+            );
+
+            *RESULTS.lock().unwrap() = out;
+            text("editor-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<EditorProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("editor-probe-ready").unwrap();
+        drop(app);
+
+        let got = RESULTS.lock().unwrap().clone();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], ((137, 89), [44, 155, 222, 255]));
+        assert_eq!(got[1], ((191, 73), [210, 80, 40, 255]));
+        assert_eq!(got[2], ((64, 48), [15, 200, 90, 255]));
+        assert_eq!(got[3], ((64, 48), [15, 200, 90, 255]));
+    }
+
+    #[test]
+    fn empty_url_reports_localized_error_without_adding_task_row() {
+        use std::sync::Mutex;
+        static OUT: Mutex<Option<(String, usize, String, usize)>> = Mutex::new(None);
+
+        #[component]
+        fn UrlEmptyProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let before = store.entries.get_untracked().len();
+            store.shorten_url_value("   ".to_owned(), TaskSettings::default());
+            let s1 = store.status_line.get_untracked();
+            let c1 = store.entries.get_untracked().len() - before;
+
+            store.share_url_value(String::new(), TaskSettings::default());
+            let s2 = store.status_line.get_untracked();
+            let c2 = store.entries.get_untracked().len() - before;
+
+            *OUT.lock().unwrap() = Some((s1, c1, s2, c2));
+            text("url-empty-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<UrlEmptyProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("url-empty-probe-ready").unwrap();
+        drop(app);
+
+        let (s1, c1, s2, c2) = OUT.lock().unwrap().take().unwrap();
+        assert_eq!(s1, tr(m::UploadTask_ThreadDoWork_URL_is_empty_));
+        assert_eq!(s2, tr(m::UploadTask_ThreadDoWork_URL_is_empty_));
+        assert_eq!(c1, 0);
+        assert_eq!(c2, 0);
+    }
+
+    #[test]
+    fn avalonia_parity_hotkey_jobs_route_correctly() {
+        use std::sync::Mutex;
+
+        static CHECKS: Mutex<Vec<(&'static str, bool)>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn HotkeyParityProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let mut out = Vec::new();
+
+            // 1. ImageViewer opens the dedicated Image Viewer tool window.
+            store.run_hotkey_job_with_settings(HotkeyType::ImageViewer, None);
+            out.push(("image_viewer_open", store.tools.image_viewer_open.get_untracked()));
+
+            // 2. QRCodeDecodeFromScreen opens QR Code window without "not available yet".
+            store.run_hotkey_job_with_settings(HotkeyType::QRCodeDecodeFromScreen, None);
+            out.push(("qr_screen_open", store.tools.qr_code_open.get_untracked()));
+            out.push((
+                "qr_screen_status_ok",
+                !store.status_line.get_untracked().contains("not available yet"),
+            ));
+
+            // 3. QRCodeScanRegion enters region selection overlay.
+            store.region_open.set(false);
+            store.run_hotkey_job_with_settings(HotkeyType::QRCodeScanRegion, None);
+            out.push(("qr_region_select_open", store.region_open.get_untracked()));
+            store.region_open.set(false);
+
+            // 4. ClassicRuler enters frozen-screen region overlay, not the floating Ruler tool.
+            store.tools.ruler_open.set(false);
+            store.run_hotkey_job_with_settings(HotkeyType::ClassicRuler, None);
+            out.push(("classic_ruler_overlay_open", store.region_open.get_untracked()));
+            out.push(("classic_ruler_not_floating_tool", !store.tools.ruler_open.get_untracked()));
+            store.region_open.set(false);
+
+            // 5. StartAutoCapture starts running; StopAutoCapture stops it.
+            store.run_hotkey_job_with_settings(HotkeyType::StartAutoCapture, None);
+            out.push(("auto_capture_started", store.tools.auto_capture_running.get_untracked()));
+            store.run_hotkey_job_with_settings(HotkeyType::StopAutoCapture, None);
+            out.push(("auto_capture_stopped", !store.tools.auto_capture_running.get_untracked()));
+
+            // 6. A missing active window must not record the configured custom region.
+            let mut rec_task = TaskSettings::for_job(HotkeyType::ScreenRecorderActiveWindow);
+            rec_task.override_screenshots_folder = true;
+            rec_task.screenshots_folder = "/tmp/workflow-rec-out".to_owned();
+            rec_task.use_default_capture_settings = false;
+            let mut cap = TaskSettingsCapture::default();
+            cap.screen_record_show_bar = true;
+            cap.capture_custom_region = sharex_core::drawing::DRect { x: 10, y: 20, width: 640, height: 480 };
+            rec_task.capture_settings = Some(cap);
+            store.run_hotkey_job_with_settings(HotkeyType::ScreenRecorderActiveWindow, Some(rec_task.clone()));
+            out.push(("rec_active_window_no_region_picker", !store.region_open.get_untracked()));
+            out.push(("rec_missing_window_cancelled", !store.screen_record_setup.get_untracked().open));
+
+            // 7. Custom recording preserves both workflow settings and the requested region.
+            store.run_hotkey_job_with_settings(HotkeyType::ScreenRecorderCustomRegion, Some(rec_task));
+            out.push((
+                "rec_workflow_task_preserved",
+                store
+                    .screen_record_setup
+                    .get_untracked()
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.screenshots_folder == "/tmp/workflow-rec-out"),
+            ));
+
+            let custom_setup = store.screen_record_setup.get_untracked();
+            out.push((
+                "rec_custom_region_applied",
+                custom_setup.region.width == 640 && custom_setup.region.height == 480,
+            ));
+
+            // 8. StripMetadata, ActiveWindowBorderless, ToggleTrayMenu, PinToScreenFromFile do not report "not available yet".
+            for (name, job) in [
+                ("strip_metadata", HotkeyType::StripMetadata),
+                ("active_window_borderless", HotkeyType::ActiveWindowBorderless),
+                ("toggle_tray_menu", HotkeyType::ToggleTrayMenu),
+                ("pin_from_file", HotkeyType::PinToScreenFromFile),
+            ] {
+                store.status_line.set(String::new());
+                store.run_hotkey_job_with_settings(job, None);
+                let s = store.status_line.get_untracked();
+                out.push((name, !s.is_empty() && !s.contains("not available yet")));
+            }
+
+            *CHECKS.lock().unwrap() = out;
+            text("hotkey-parity-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<HotkeyParityProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("hotkey-parity-probe-ready").unwrap();
+        drop(app);
+
+        for (label, ok) in CHECKS.lock().unwrap().iter() {
+            assert!(*ok, "hotkey parity check failed: {label}");
+        }
+    }
+}

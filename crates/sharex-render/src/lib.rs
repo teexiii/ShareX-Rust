@@ -27,7 +27,8 @@ use tiny_skia::{
 };
 use uuid::Uuid;
 
-fn color(c: Rgba8) -> Color {
+/// A tiny-skia color of a straight color.
+pub(crate) fn color(c: Rgba8) -> Color {
     Color::from_rgba8(c.r, c.g, c.b, c.a)
 }
 
@@ -346,9 +347,17 @@ impl Renderer {
     /// A processed copy of the pixels under an effect annotation, cached by its geometry and settings.
     fn region(&mut self, a: &Annotation, source: &Arc<Pixmap>, bounds: IntRect, make: impl FnOnce(&Pixmap) -> Pixmap) -> Option<Arc<(Pixmap, IntRect)>> {
         use std::hash::{Hash, Hasher};
+        // The settings' text goes straight into the hasher: this runs for every effect annotation on every draw.
+        struct HashWrite<'a, H: Hasher>(&'a mut H);
+        impl<H: Hasher> std::fmt::Write for HashWrite<'_, H> {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.write(s.as_bytes());
+                Ok(())
+            }
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         bounds.hash(&mut h);
-        format!("{:?}{:?}", a.kind, a.fill_color).hash(&mut h);
+        let _ = std::fmt::Write::write_fmt(&mut HashWrite(&mut h), format_args!("{:?}{:?}", a.kind, a.fill_color));
         let key = (a.id, h.finish());
         if let Some(r) = self.regions.get(&key) {
             return Some(r.clone());
@@ -526,7 +535,7 @@ impl Renderer {
                     _ => None,
                 };
                 match edge.and_then(|(w, h, colors)| {
-                    let raw: Vec<u8> = colors.iter().flat_map(|c| [c.r, c.g, c.b, c.a]).collect();
+                    let raw: Vec<u8> = colors.iter().flat_map(|c| c.to_array()).collect();
                     effects::pixmap_from_rgba(w, h, &raw).map(|pm| (pm, w, h))
                 }) {
                     Some((pm, w, h)) => {
@@ -1927,7 +1936,7 @@ mod caret_tests {
                 Kind::Step {
                     number: 12,
                     step_type: sharex_annotate::StepType::Numeric,
-                    text: style.clone(),
+                    text: style,
                     tail: None,
                     tail_enabled: false,
                 },

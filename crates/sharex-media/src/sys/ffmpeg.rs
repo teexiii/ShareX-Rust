@@ -43,6 +43,11 @@ const MAX_OUTPUT_LATENCY: f64 = 5.0;
 /// pictures start without it: FFmpeg decoding the sound and the output starting up.
 const SOUND_START_GRACE: f64 = 1.5;
 
+/// FFmpeg's input option for the file being played: FFmpeg may read local files and pipes for it and nothing else, so
+/// a playlist or another file that names further inputs inside it, under a video's name, can't make FFmpeg fetch a
+/// network address or open one of its other protocols. It goes before the `-i` it is for.
+const LOCAL_INPUT: [&str; 2] = ["-protocol_whitelist", "file,pipe"];
+
 /// The output's reported latency, in seconds, as far as playback believes it: not negative and at most
 /// [`MAX_OUTPUT_LATENCY`].
 fn believed_latency(latency: f64) -> f64 {
@@ -93,8 +98,9 @@ struct Shared {
 
 type State = Arc<Mutex<Shared>>;
 
-fn lock(state: &State) -> std::sync::MutexGuard<'_, Shared> {
-    state.lock().unwrap_or_else(|e| e.into_inner())
+/// Locks `m`, carrying on past a panic in another holder (the state stays usable).
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn update(state: &State, f: impl FnOnce(&mut Shared)) {
@@ -201,12 +207,8 @@ struct SlotState {
 
 type Slot = Arc<Mutex<SlotState>>;
 
-fn slot_lock(slot: &Slot) -> std::sync::MutexGuard<'_, SlotState> {
-    slot.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn register(slot: &Slot, mut child: Child) {
-    let mut s = slot_lock(slot);
+    let mut s = lock(slot);
     if s.closed {
         let _ = child.kill();
     }
@@ -214,7 +216,7 @@ fn register(slot: &Slot, mut child: Child) {
 }
 
 fn kill(slot: &Slot) {
-    let mut s = slot_lock(slot);
+    let mut s = lock(slot);
     s.closed = true;
     if let Some(child) = s.child.as_mut() {
         let _ = child.kill();
@@ -222,7 +224,7 @@ fn kill(slot: &Slot) {
 }
 
 fn reap(slot: &Slot) {
-    if let Some(mut child) = slot_lock(slot).child.take() {
+    if let Some(mut child) = lock(slot).child.take() {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -242,6 +244,13 @@ fn read_full(from: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// `ffmpeg -i <input>`, which reports what the file holds.
+fn probe_command(ffmpeg: &Path, input: &std::ffi::OsStr) -> Command {
+    let mut c = Command::new(ffmpeg);
+    c.args(["-nostdin", "-hide_banner"]).args(LOCAL_INPUT).arg("-i").arg(input);
+    c
+}
+
 /// A file FFmpeg can read, and what it said about it.
 struct Source {
     ffmpeg: PathBuf,
@@ -259,9 +268,7 @@ impl Source {
     fn open(path: &Path, ffmpeg: &Path) -> Result<Option<Source>> {
         let mut input = OsString::from("file:");
         input.push(path.as_os_str());
-        let output = Command::new(ffmpeg)
-            .args(["-nostdin", "-hide_banner", "-i"])
-            .arg(&input)
+        let output = probe_command(ffmpeg, &input)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -294,7 +301,7 @@ impl Source {
         if copyts {
             c.arg("-copyts");
         }
-        c.arg("-i").arg(&self.input).stdin(Stdio::null());
+        c.args(LOCAL_INPUT).arg("-i").arg(&self.input).stdin(Stdio::null());
         c
     }
 
@@ -497,11 +504,11 @@ struct Clock {
 
 impl Clock {
     fn now(&self) -> Option<f64> {
-        self.at.lock().unwrap_or_else(|e| e.into_inner()).map(|(at, since)| at + since.elapsed().as_secs_f64())
+        lock(&self.at).map(|(at, since)| at + since.elapsed().as_secs_f64())
     }
 
     fn run_from(&self, at: f64) {
-        *self.at.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, Instant::now()));
+        *lock(&self.at) = Some((at, Instant::now()));
     }
 
     fn latency(&self) -> f64 {
@@ -514,7 +521,7 @@ impl Clock {
 
     /// Follows the sound: moves only when it drifted more than a few milliseconds, so pictures don't jitter.
     fn follow(&self, at: f64) {
-        let mut c = self.at.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = lock(&self.at);
         let drift = c.map_or(f64::INFINITY, |(a, s)| (a + s.elapsed().as_secs_f64() - at).abs());
         if drift > 0.015 {
             *c = Some((at, Instant::now()));
@@ -621,7 +628,7 @@ impl Session {
                 }));
                 pictured.store(true, Ordering::Relaxed);
                 if !stop.load(Ordering::Relaxed) {
-                    *end.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.map(|_| last).map_err(|e| format!("{e:#}")));
+                    *lock(&end) = Some(result.map(|_| last).map_err(|e| format!("{e:#}")));
                 }
             })
         };
@@ -638,7 +645,7 @@ impl Session {
     /// FFmpeg's error.
     /// A stalled sound output can't hold the end past the video's length: the clock runs on without it.
     fn finished(&mut self, fps: f64, duration: f64) -> Option<Result<(), String>> {
-        let end = self.video_end.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let end = lock(&self.video_end).clone()?;
         match end {
             Ok(last) => {
                 let now = self.clock.now();
@@ -925,7 +932,7 @@ pub fn thumbnails(path: &Path, ffmpeg: &Path, duration: f64, count: usize, max: 
                     if let Err(e) = decoded {
                         log::debug!("a filmstrip frame at {target:.3}s failed: {e:#}");
                     }
-                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = found;
+                    *lock(&results[i]) = found;
                 }
             });
         }
@@ -937,6 +944,14 @@ pub fn thumbnails(path: &Path, ffmpeg: &Path, duration: f64, count: usize, max: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ffmpeg_reads_only_local_files_for_the_media() {
+        let args = |c: &Command| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        assert_eq!(args(&probe_command(Path::new("ffmpeg"), std::ffi::OsStr::new("file:in.mp4"))), "-nostdin -hide_banner -protocol_whitelist file,pipe -i file:in.mp4");
+        let source = Source { ffmpeg: "ffmpeg".into(), input: "file:in.mp4".into(), probe: Probe::default(), video: 0, duration: 1.0, fps: 30.0 };
+        assert_eq!(args(&source.command(1.5, "error", true)), "-nostdin -hide_banner -nostats -loglevel error -ss 1.500000 -copyts -protocol_whitelist file,pipe -i file:in.mp4");
+    }
 
     #[test]
     fn pictures_wait_for_the_sound_through_the_outputs_latency() {

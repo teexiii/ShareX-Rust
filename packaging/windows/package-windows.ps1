@@ -4,7 +4,13 @@ param(
     [string]$Version = "",
     [string]$PrebuiltDir = "",
     [string]$OutputDir = "Output",
-    [switch]$SkipSetup
+    [switch]$SkipSetup,
+    # Take Licenses\ThirdPartyNotices.txt from the prebuilt folder as it is instead of writing it: the release
+    # workflow writes it where the Rust toolchain is and packages (and signs) in a job that has none.
+    [switch]$UsePrebuiltNotices,
+    # Sign the setup and the uninstaller it carries with the ShareX certificate, through sign-file.ps1 as Inno Setup's
+    # sign tool. The release workflow's packaging job passes it once it has signed the executables.
+    [switch]$Sign
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,7 +39,7 @@ if (-not $Version) {
 $targetTriple = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 if (-not $PrebuiltDir) {
     Write-Host "Building ShareX $Version for $targetTriple (profile=dist)..."
-    & cargo build --manifest-path $cargoTomlPath --profile dist --target $targetTriple -p sharex -p sharex-trigger -p sharex-native-messaging-host --locked
+    & cargo build --manifest-path $cargoTomlPath --profile dist --target $targetTriple -p sharex -p sharex-launcher -p sharex-trigger -p sharex-native-messaging-host --locked
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -41,7 +47,7 @@ if (-not $PrebuiltDir) {
 }
 
 $resolvedPrebuilt = (Resolve-Path $PrebuiltDir).Path
-foreach ($requiredExe in @("sharex.exe", "sharex-trigger.exe", "sharex-native-messaging-host.exe")) {
+foreach ($requiredExe in @("sharex.exe", "sharex-launcher.exe", "sharex-trigger.exe", "sharex-native-messaging-host.exe")) {
     $exePath = Join-Path $resolvedPrebuilt $requiredExe
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Missing prebuilt Windows binary: $exePath"
@@ -62,10 +68,23 @@ if (-not (Test-Path -LiteralPath $ijgNotice -PathType Leaf)) {
     throw "Missing $ijgNotice (sharex-tools' build script writes it)"
 }
 
-# Every crate's and other third-party notice, written by scripts/third-party-notices.py (#1354).
-$notices = Join-Path $repoRoot "packaging\ThirdPartyNotices.txt"
-if (-not (Test-Path -LiteralPath $notices -PathType Leaf)) {
-    throw "Missing $notices (scripts/third-party-notices.py writes it)"
+# Every crate's and other third-party notice is written from Cargo.lock into the staged Licenses folder (#1354). Each
+# candidate is tried, because `python` and `python3` can be the Microsoft Store's stub, which only opens the Store.
+if ($UsePrebuiltNotices) {
+    $prebuiltNotices = Join-Path $resolvedPrebuilt "Licenses\ThirdPartyNotices.txt"
+    if (-not (Test-Path -LiteralPath $prebuiltNotices -PathType Leaf)) {
+        throw "Missing $prebuiltNotices (-UsePrebuiltNotices takes the notices the build wrote)"
+    }
+} else {
+    $python = @(@("py", "-3"), @("python3"), @("python")) | Where-Object {
+        $exe = $_[0]
+        $pyArgs = @($_ | Select-Object -Skip 1)
+        (Get-Command $exe -ErrorAction SilentlyContinue) -and $(try { & $exe @pyArgs --version *> $null; $LASTEXITCODE -eq 0 } catch { $false })
+    } | Select-Object -First 1
+    if (-not $python) {
+        throw "Python 3 is needed to write the third-party notices (scripts/third-party-notices.py)"
+    }
+    $noticesScript = Join-Path $repoRoot "scripts\third-party-notices.py"
 }
 
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
@@ -79,12 +98,27 @@ try {
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex.exe") -Destination (Join-Path $stageDir "sharex.exe") -Force
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-trigger.exe") -Destination (Join-Path $stageDir "sharex-trigger.exe") -Force
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-native-messaging-host.exe") -Destination (Join-Path $stageDir "sharex-native-messaging-host.exe") -Force
+    # FFmpeg for recording and the video tools, put in the prebuilt folder by the release workflow (its licence comes
+    # with the Licenses folder). A local package without it records with the FFmpeg the user sets up.
+    $ffmpegPath = Join-Path $resolvedPrebuilt "ffmpeg.exe"
+    if (Test-Path -LiteralPath $ffmpegPath -PathType Leaf) {
+        Copy-Item -LiteralPath $ffmpegPath -Destination (Join-Path $stageDir "ffmpeg.exe") -Force
+    } else {
+        Write-Warning "No ffmpeg.exe in $resolvedPrebuilt; the package will not include FFmpeg."
+    }
 
     Get-ChildItem -Path $resolvedPrebuilt -Filter "*.dll" -File | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageDir $_.Name) -Force
     }
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "Licenses") -Destination (Join-Path $stageDir "Licenses") -Recurse -Force
-    Copy-Item -LiteralPath $notices -Destination (Join-Path $stageDir "Licenses\ThirdPartyNotices.txt") -Force
+    # With -UsePrebuiltNotices the notices came with the Licenses folder copied above.
+    if (-not $UsePrebuiltNotices) {
+        $pythonArgs = @($python | Select-Object -Skip 1)
+        & $python[0] @pythonArgs $noticesScript --output (Join-Path $stageDir "Licenses\ThirdPartyNotices.txt")
+        if ($LASTEXITCODE -ne 0) {
+            throw "scripts/third-party-notices.py failed"
+        }
+    }
 
     foreach ($manifest in @("host-manifest-chrome.json", "host-manifest-firefox.json")) {
         $fromPrebuilt = Join-Path $resolvedPrebuilt $manifest
@@ -108,16 +142,23 @@ try {
             $mDir = Join-Path $modelsDest $model
             New-Item -ItemType Directory -Path $mDir -Force | Out-Null
             foreach ($file in @("inference.onnx", "inference.yml")) {
-                Copy-Item -LiteralPath (Join-Path $repoRoot "legacy\ShareX.OCR\Models\$model\$file") -Destination (Join-Path $mDir $file) -Force
+                Copy-Item -LiteralPath (Join-Path $repoRoot "crates\sharex-ocr\models\$model\$file") -Destination (Join-Path $mDir $file) -Force
             }
         }
     }
 
     Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE.txt") -Destination (Join-Path $stageDir "LICENSE.txt") -Force
 
-    # Portable archive (adds empty `Portable` marker file at the root)
+    # Portable archive. The `sharex.exe` at its root is the launcher and ShareX itself is in `app\`, which the launcher
+    # moves into a slot on the first start; an update unpacks this same zip into the other slot. The `Portable` marker,
+    # the settings and what browsers and scripts start stay at the root. The setup has no launcher.
     $portableStage = Join-Path $tempRoot "portable"
-    Copy-Item -LiteralPath $stageDir -Destination $portableStage -Recurse -Force
+    New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
+    Copy-Item -LiteralPath $stageDir -Destination (Join-Path $portableStage "app") -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-launcher.exe") -Destination (Join-Path $portableStage "sharex.exe") -Force
+    foreach ($file in @("sharex-trigger.exe", "sharex-native-messaging-host.exe", "host-manifest-chrome.json", "host-manifest-firefox.json", "ShareX_File_Icon.ico", "LICENSE.txt")) {
+        Copy-Item -LiteralPath (Join-Path $stageDir $file) -Destination (Join-Path $portableStage $file) -Force
+    }
     New-Item -ItemType File -Path (Join-Path $portableStage "Portable") -Force | Out-Null
 
     $portableZip = Join-Path $resolvedOutput "ShareX-$Version-portable-$Arch.zip"
@@ -146,13 +187,20 @@ try {
         }
 
         $issPath = Join-Path $PSScriptRoot "ShareX-setup.iss"
-        & $iscc.Source `
-            "/DPlatform=$Arch" `
-            "/DMyAppVersion=$Version" `
-            "/DMyAppReleaseDirectory=$stageDir" `
-            "/DMyAppOutputDirectory=$resolvedOutput" `
-            "/DMyAppRootDirectory=$repoRoot" `
-            $issPath
+        $isccArgs = @(
+            "/DPlatform=$Arch",
+            "/DMyAppVersion=$Version",
+            "/DMyAppReleaseDirectory=$stageDir",
+            "/DMyAppOutputDirectory=$resolvedOutput",
+            "/DMyAppRootDirectory=$repoRoot"
+        )
+        if ($Sign) {
+            # Inno Setup puts the quoted file name for $f and a quote for $q.
+            $signScript = Join-Path $PSScriptRoot "sign-file.ps1"
+            $isccArgs += '/Sartifact=pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $q' + $signScript + '$q $f'
+            $isccArgs += "/DSignSetup"
+        }
+        & $iscc.Source @isccArgs $issPath
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC.exe failed with exit code $LASTEXITCODE"
         }

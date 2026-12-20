@@ -5,9 +5,6 @@
 //! ported call for call from its C# `Apply` and the HelpersLib Skia helpers it calls (`SkiaImageHelpers`,
 //! `SkiaColorMatrixManager`, `SkiaConvolutionMatrixManager`, `SkiaDrawing`), on the SkiaSharp-compatible operations of
 //! `sharex_imaging::effects::skia`. Images are straight-alpha RGBA.
-//!
-//! `scripts/preset-effects/check.sh` runs an effect in the C# app and here on the same image and prints the
-//! difference.
 
 mod adjustments;
 mod drawings;
@@ -16,7 +13,11 @@ mod manipulations;
 pub mod package;
 
 use image::RgbaImage;
-use sharex_core::image_effects::{EffectGroup, ImageEffectPreset, PresetEffect};
+use sharex_core::image_effects::{EffectGroup, GradientStop, ImageEffectPreset, PresetEffect};
+use sharex_imaging::effects::skia::DotNetRandom;
+
+/// A straight RGBA pixel.
+pub(crate) type Px = [u8; 4];
 
 /// Runs a preset's enabled effects in order on a copy of `image` (`ImageEffectPreset.ApplyEffects`). `None` when an
 /// effect gives no image, which stops the preset there.
@@ -39,15 +40,19 @@ fn run_effect(effect: &PresetEffect, image: RgbaImage) -> Option<RgbaImage> {
     let Some(def) = effect.def() else {
         return Some(image);
     };
-    let applied = match def.group {
+    match dispatch(def.group, effect, image) {
+        Applied::Done(result) => result,
+        Applied::NotPorted(image) => Some(image),
+    }
+}
+
+/// Applies `effect` through its group's module.
+fn dispatch(group: EffectGroup, effect: &PresetEffect, image: RgbaImage) -> Applied {
+    match group {
         EffectGroup::Adjustments => adjustments::apply(effect, image),
         EffectGroup::Drawings => drawings::apply(effect, image),
         EffectGroup::Filters => filters::apply(effect, image),
         EffectGroup::Manipulations => manipulations::apply(effect, image),
-    };
-    match applied {
-        Applied::Done(result) => result,
-        Applied::NotPorted(image) => Some(image),
     }
 }
 
@@ -58,30 +63,48 @@ pub fn is_ported(type_name: &str) -> bool {
     };
     let probe = RgbaImage::new(1, 1);
     let effect = PresetEffect::new(def);
-    !matches!(
-        match def.group {
-            EffectGroup::Adjustments => adjustments::apply(&effect, probe),
-            EffectGroup::Drawings => drawings::apply(&effect, probe),
-            EffectGroup::Filters => filters::apply(&effect, probe),
-            EffectGroup::Manipulations => manipulations::apply(&effect, probe),
-        },
-        Applied::NotPorted(_)
-    )
+    !matches!(dispatch(def.group, &effect, probe), Applied::NotPorted(_))
 }
 
-/// The largest image an effect makes or reads: 1 GiB of pixels (16384 x 16384), well past any screenshot. Checked
-/// before allocating, since a failed allocation aborts the process where a failed check is a panic [`apply_effect`]
-/// turns into a failed effect. An effect keeps a few copies alive at once, so it peaks at a few times this.
-const MAX_IMAGE_BYTES: i64 = 1 << 30;
+/// The size checks of the effects: 1 GiB of pixels at most, checked before allocating, since a failed allocation aborts
+/// the process where a failed check is a panic [`apply_effect`] turns into a failed effect.
+pub(crate) use sharex_imaging::effects::skia::{check_size, fits};
 
-/// Whether a `w` x `h` RGBA image is within [`MAX_IMAGE_BYTES`].
-pub(crate) fn fits(w: i64, h: i64) -> bool {
-    w >= 0 && h >= 0 && w.saturating_mul(h).saturating_mul(4) <= MAX_IMAGE_BYTES
+// ---------------------------------------------------------------------------------------------------------------------
+// Helpers the groups share
+
+/// A straight color property as a pixel.
+pub(crate) fn color(e: &PresetEffect, name: &str) -> Px {
+    e.color(name).to_array()
 }
 
-/// Fails the effect (a panic, caught by [`apply_effect`]) when a `w` x `h` image would be negative or too large.
-pub(crate) fn check_size(w: i64, h: i64) {
-    assert!(fits(w, h), "an image of {w} x {h} is too large");
+/// A gradient stop's color as a straight pixel.
+pub(crate) fn stop_px(stop: &GradientStop) -> Px {
+    stop.color.to_array()
+}
+
+/// `Math.Round` of a float, to even.
+pub(crate) fn round_f32(v: f32) -> i32 {
+    (v as f64).round_ties_even() as i32
+}
+
+/// `SkiaImageHelpers.ApplyAspectRatio`: a zero width or height follows the image's aspect ratio.
+pub(crate) fn apply_aspect_ratio(width: i32, height: i32, (iw, ih): (i32, i32)) -> (i32, i32) {
+    if width == 0 {
+        (round_f32(height as f32 / ih as f32 * iw as f32), height)
+    } else if height == 0 {
+        (width, round_f32(width as f32 / iw as f32 * ih as f32))
+    } else {
+        (width, height)
+    }
+}
+
+/// `RandomFast.Next(min, max)`: `min` to `max`, both included.
+pub(crate) fn next_inclusive(random: &mut DotNetRandom, min: i32, max: i32) -> i32 {
+    if min >= max {
+        return min;
+    }
+    random.next_range(min, max.saturating_add(1))
 }
 
 /// What a group module did with an effect.

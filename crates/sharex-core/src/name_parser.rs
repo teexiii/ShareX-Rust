@@ -23,31 +23,14 @@ const ALPHANUMERIC_INVERSE: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH
 const HEXADECIMAL: &str = "0123456789ABCDEF";
 const BASE56: &str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz";
 
-const ADJECTIVES: &str = include_str!("../../../legacy/ShareX.HelpersLib/Resources/adjectives.txt");
-const ANIMALS: &str = include_str!("../../../legacy/ShareX.HelpersLib/Resources/animals.txt");
-const EMOJI_SOURCE: &str = include_str!("../../../legacy/ShareX.HelpersLib/Emoji.cs");
+const ADJECTIVES: &str = include_str!("../assets/adjectives.txt");
+const ANIMALS: &str = include_str!("../assets/animals.txt");
+/// `Emoji.Emojis`, one per line: the smileys, animals and nature, food and drink, travel and places, and objects lists.
+const EMOJI_LIST: &str = include_str!("../assets/emojis.txt");
 
-/// `Emoji.Emojis`: the smileys, animals and nature, food and drink, travel and places, and objects lists.
 fn emojis() -> &'static [String] {
     static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| {
-        let mut out = Vec::new();
-        for name in [
-            "Smileys",
-            "AnimalsNature",
-            "FoodDrink",
-            "TravelPlaces",
-            "Objects",
-        ] {
-            let marker = format!("public static string[] {name} = new string[] {{");
-            if let Some(start) = EMOJI_SOURCE.find(&marker) {
-                let rest = &EMOJI_SOURCE[start + marker.len()..];
-                let body = &rest[..rest.find('}').unwrap_or(rest.len())];
-                out.extend(body.split('"').skip(1).step_by(2).map(str::to_string));
-            }
-        }
-        out
-    })
+    LIST.get_or_init(|| EMOJI_LIST.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
 fn random_line(text: &str) -> String {
@@ -281,7 +264,7 @@ fn windows_zone(id: &str) -> Option<chrono_tz::Tz> {
         .get_or_init(|| {
             WINDOWS_ZONE_DATA
                 .lines()
-                .filter_map(|l| l.split_once(" = ").map(|(w, i)| (w, i)))
+                .filter_map(|l| l.split_once(" = "))
                 .collect()
         })
         .iter()
@@ -1085,7 +1068,9 @@ impl NameParser {
         .iter()
         .any(|e| s.contains(e))
         {
-            self.auto_increment_number += 1;
+            // `AutoIncrementNumber++` wraps as C#'s unchecked arithmetic does; a number edited to the maximum in the
+            // settings file must not panic a debug build.
+            self.auto_increment_number = self.auto_increment_number.wrapping_add(1);
             let n = self.auto_increment_number;
             for (t, v) in entries_with_values(&s, "%ib") {
                 let radix = *v.first().unwrap_or(&0) as usize;
@@ -1277,6 +1262,9 @@ mod tests {
         p.auto_increment_number = 9;
         assert_eq!(p.parse("img_%i{3}_%ix"), "img_010_a");
         assert_eq!(p.auto_increment_number, 10);
+        // The largest number wraps rather than overflowing.
+        p.auto_increment_number = i64::MAX;
+        assert_eq!(p.parse("%i"), i64::MIN.to_string());
     }
 
     #[test]

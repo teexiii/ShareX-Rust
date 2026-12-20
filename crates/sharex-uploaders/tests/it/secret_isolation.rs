@@ -257,13 +257,6 @@ struct Picker {
 }
 
 impl Interaction for Picker {
-    fn input_box(&self, _: &str, d: &str) -> Option<String> {
-        Some(d.into())
-    }
-    fn select(&self, v: &[String]) -> Option<String> {
-        v.first().cloned()
-    }
-    fn output_box(&self, _: &str, _: &str) {}
     fn pick_instance(&self, prompt: &InstancePickerPrompt) -> Option<String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen.lock().unwrap().push(prompt.clone());
@@ -315,6 +308,7 @@ fn upload_png(
 
 #[test]
 fn an_invalid_instance_sends_nothing_and_the_picker_offers_only_valid_ones() {
+    sharex_l10n::set_language("en");
     let (endpoint, recorded, _listener) = serve_once();
     let store = MemorySecretStore::new();
     let (table, broken_id, working_id) = broken_and_working(&endpoint, &store);

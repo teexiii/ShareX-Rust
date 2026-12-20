@@ -2,6 +2,8 @@
 //! (`ShareX/ShareX#8868`, `R008 §3.10`, ported from `XerahS.CLI/Commands/RouteCommand.cs`).
 //!
 //! Usage:
+//!
+//! ```text
 //!   sharex instance list
 //!   sharex instance add <uploader> <name>
 //!   sharex instance duplicate <source> [new-name]
@@ -13,13 +15,14 @@
 //!   sharex route explain [--as-file] <file>
 //!   sharex route migrate [--apply | --repair-hotkeys]
 //!   sharex upload [--as-file] [--explain] [--instance <name-or-id> | --uploader <target>] <file>
+//! ```
 
 use sharex_core::AppPaths;
 use sharex_core::settings::{self, ApplicationConfig, HotkeysConfig};
 use sharex_uploaders::instances;
 use sharex_uploaders::oauth::secrets::{PlatformSecretStore, SecretStore};
 use sharex_uploaders::routes::{self, RouteOutcome, RouteStore, RouteTarget};
-use sharex_uploaders::{DataKind, Destinations, Job, NoInteraction, UploaderService, UploadersConfig};
+use sharex_uploaders::{DataKind, Job, NoInteraction, UploaderService, UploadersConfig};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -36,11 +39,12 @@ pub fn try_run(args: &[String]) -> Option<i32> {
     if cmd != "route" && cmd != "upload" && cmd != "instance" {
         return None;
     }
-    // The parameter of a switch is not a verb: `sharex -task upload a.png` starts the task named `upload`, as the
-    // check for arguments sent to a running ShareX (`validate_forwarded`) already reads it.
-    let parsed = sharex_app::StartOptions::parse(args.to_vec());
-    if parsed.commands.iter().any(|c| c.is_command && c.parameter.as_deref() == Some(cmd)) {
-        return None;
+    // The parameter of a switch is not a verb: `sharex -task upload a.png` starts the task named `upload`.
+    if sub_idx > 0 {
+        let prev = args[sub_idx - 1].trim_start_matches(['-', '/']);
+        if prev.eq_ignore_ascii_case("task") || prev.eq_ignore_ascii_case("workflow") {
+            return None;
+        }
     }
 
     // No window here, so the startup errors the app shows in message boxes go to stderr.
@@ -78,9 +82,30 @@ pub fn try_run(args: &[String]) -> Option<i32> {
     Some(code)
 }
 
-fn default_destinations(config: &ApplicationConfig) -> Destinations {
-    let task = &config.default_task_settings;
-    Destinations {
+fn data_kind_for(path: &Path, app_config: &ApplicationConfig, as_file: bool) -> DataKind {
+    if as_file {
+        return DataKind::File;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext.is_empty() {
+        return DataKind::File;
+    }
+    let adv = app_config.default_task_settings.advanced();
+    if adv.image_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+        return DataKind::Image;
+    }
+    if adv.text_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
+        return DataKind::Text;
+    }
+    DataKind::File
+}
+
+fn task_destinations(task: &sharex_core::settings::TaskSettings) -> sharex_uploaders::Destinations {
+    sharex_uploaders::Destinations {
         image: task.image_destination.clone(),
         image_file: task.image_file_destination.clone(),
         text: task.text_destination.clone(),
@@ -90,19 +115,14 @@ fn default_destinations(config: &ApplicationConfig) -> Destinations {
     }
 }
 
-fn data_kind_for(path: &Path, app_config: &ApplicationConfig, as_file: bool) -> DataKind {
-    if as_file {
-        return DataKind::File;
-    }
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let adv = app_config.default_task_settings.advanced();
-    if adv.image_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
-        DataKind::Image
-    } else if adv.text_extensions.iter().any(|e| e.eq_ignore_ascii_case(&ext)) {
-        DataKind::Text
-    } else {
-        DataKind::File
-    }
+fn job_proxy(config: &ApplicationConfig) -> Option<sharex_uploaders::http::ProxySettings> {
+    Some(sharex_uploaders::http::ProxySettings {
+        method: config.other_str("ProxySettings.ProxyMethod"),
+        host: config.other_str("ProxySettings.Host"),
+        port: config.other_i64("ProxySettings.Port", 0),
+        username: config.other_str("ProxySettings.Username"),
+        password: config.other_str("ProxySettings.Password"),
+    })
 }
 
 fn run_instance(args: &[String], uploaders: &UploadersConfig, store: &RouteStore, secrets: &PlatformSecretStore) -> i32 {
@@ -478,8 +498,12 @@ fn run_upload(args: &[String], paths: &AppPaths, app_config: &ApplicationConfig,
         return explain_file(&file_str, as_file, explicit.as_ref(), app_config, uploaders, store);
     }
 
-    // This command uploads on its own, without a task, so it asks `IsUploadAllowed` itself, before reading the file.
-    if let Some(message) = sharex_app::upload::disabled_upload_message(app_config.disable_upload) {
+    // This command uploads on its own, without a task, so it checks both `SystemOptions.DisableUpload` and
+    // `ApplicationConfig.DisableUpload` before reading the file.
+    if let Some(message) = sharex_nsh_app::disabled_upload_message_for(
+        sharex_core::sys::disable_upload_policy(),
+        app_config.disable_upload,
+    ) {
         eprintln!("{message}");
         return 1;
     }
@@ -493,11 +517,11 @@ fn run_upload(args: &[String], paths: &AppPaths, app_config: &ApplicationConfig,
         }
     };
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file_str.clone());
-    let destinations = default_destinations(app_config);
+    let destinations = task_destinations(&app_config.default_task_settings);
     let filters = &app_config.default_task_settings.upload().uploader_filters;
     let task_overrides = &app_config.default_task_settings.route_overrides;
     let kind = data_kind_for(path, app_config, as_file);
-    let job = Job { proxy: sharex_app::upload::job_proxy(app_config), known_hosts: paths.sftp_known_hosts_file(), ..Job::default() };
+    let job = Job { proxy: job_proxy(app_config), known_hosts: paths.sftp_known_hosts_file(), ..Job::default() };
     let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(NoInteraction);
     // The text uploaders take the task's text format (`TaskReferenceHelper.TextFormat`), here the default task's.
     let uploaders = &UploadersConfig { task_text_format: app_config.default_task_settings.advanced().text_format, ..uploaders.clone() };
@@ -535,18 +559,20 @@ fn run_upload(args: &[String], paths: &AppPaths, app_config: &ApplicationConfig,
 
 /// Saves a token a built-in uploader refreshed (#1799): the settings are read again, so whatever changed on disk
 /// during the upload stays, and the token goes in only while the account still holds the one the upload started from.
+///
+/// The file is locked while it is read and written, so that the app cannot write it in between, and what the app wrote
+/// in the meantime is merged in: the file never ends up pointing at a secret store entry that is gone (#1817).
 fn store_refreshed_oauth(paths: &AppPaths, app_config: &ApplicationConfig, refreshed: &sharex_uploaders::oauth::RefreshedOAuth) {
     if paths.sandbox {
         return;
     }
     let backup = paths.backup_folder();
     let path = paths.uploaders_config_file_for(app_config);
-    let (mut current, report) = UploadersConfig::load_reported(&path, Some(&backup));
-    // Settings that came from a backup or the defaults are not written over a file that could not be read.
-    if report.unreadable.is_none()
-        && refreshed.store_into(&mut current)
-        && let Err(e) = current.save(&path, Some(&backup))
-    {
+    let saved = sharex_uploaders::edit_uploaders_config(&path, Some(&backup), |current, report| {
+        // Settings that came from a backup or the defaults are not written over a file that could not be read.
+        report.unreadable.is_none() && refreshed.store_into(current)
+    });
+    if let Err(e) = saved {
         eprintln!("Warning: saving the refreshed sign-in failed: {e:#}");
     }
 }
@@ -561,7 +587,7 @@ fn explain_file(
 ) -> i32 {
     let path = Path::new(file);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.to_string());
-    let destinations = default_destinations(app_config);
+    let destinations = task_destinations(&app_config.default_task_settings);
     let table = store.snapshot();
     let filters = &app_config.default_task_settings.upload().uploader_filters;
     let task_overrides = &app_config.default_task_settings.route_overrides;
@@ -621,5 +647,21 @@ fn print_route_usage() {
     eprintln!("Usage:");
     for line in ROUTE_USAGE_LINES {
         eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cli_upload_refusal_checks_policy_before_setting() {
+        assert_eq!(sharex_nsh_app::disabled_upload_message_for(false, false), None);
+        let policy = sharex_nsh_app::disabled_upload_message_for(true, false)
+            .expect("system policy should disable CLI uploads");
+        let both = sharex_nsh_app::disabled_upload_message_for(true, true)
+            .expect("system policy + setting should disable CLI uploads");
+        let setting = sharex_nsh_app::disabled_upload_message_for(false, true)
+            .expect("app setting should disable CLI uploads");
+        assert_eq!(policy, both, "system policy message should take precedence over user setting");
+        assert_ne!(policy, setting, "system policy and user setting should produce distinct refusal messages");
     }
 }

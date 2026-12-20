@@ -1,6 +1,6 @@
 # Development
 
-How we work together (branches, ownership, what makes a PR done) is in [AGENTS.md](../../AGENTS.md); who is doing what is in [STATUS.md](STATUS.md).
+How we work together (commits, pull requests, translations) is in [AGENTS.md](../../AGENTS.md); who is doing what is in [STATUS.md](STATUS.md).
 
 ## Build and run
 
@@ -22,9 +22,9 @@ A build makes three executables, which ship together in one folder (matching C# 
   sharex-native-messaging-host`). On Windows its build also puts `host-manifest-chrome.json` and
   `host-manifest-firefox.json` next to the executables; the Integration page registers those files with Chrome and
   Firefox, and they name the host by its file name. A release builds all binaries (`cargo build --release -p sharex -p
-  sharex-trigger -p sharex-native-messaging-host`) and ships the executables, the two manifests, `ShareX_File_Icon.ico`, the OCR models in `Models/` (copied there by `sharex-ocr`'s build) and ONNX Runtime, which `sharex-onnx`'s build downloads once from NuGet and copies there: `onnxruntime.dll`, `onnxruntime_providers_shared.dll` and `DirectML.dll` (for the Background remover's GPU device) on Windows, `libonnxruntime.so` and `libonnxruntime_providers_shared.so` on Linux, `libonnxruntime.dylib` on macOS (Apple silicon only: Microsoft ships none for Intel macOS), and their licences and third-party notices in `Licenses/`, where `sharex-tools`' build also writes the Independent JPEG Group's notice for its JPEG writer (`libjpeg-turbo_license.txt`). The packaging scripts in `packaging/` copy them and stop when one is missing. `sharex-trigger` lands beside `sharex`; on Linux `install-linux.sh`, the `.deb` and the `.rpm` also link it into `bin/` so compositor bindings find it on `PATH`, the AppImage runs it as `ShareX-….AppImage --trigger <job>`, and on macOS it is `ShareX.app/Contents/MacOS/sharex-trigger`. Without them ShareX still starts and only OCR and the Background remover report ONNX Runtime missing. Offline, set `SHAREX_ONNXRUNTIME_SKIP_DOWNLOAD=1` or `CARGO_NET_OFFLINE=true` (`cargo --offline` alone doesn't tell the build script) and point `ORT_DYLIB_PATH` at a library.
+  sharex-trigger -p sharex-native-messaging-host`) and ships the executables, the two manifests, `ShareX_File_Icon.ico`, the OCR models in `Models/` (copied there by `sharex-ocr`'s build) and ONNX Runtime, which `sharex-onnx`'s build downloads once from NuGet and copies there: `onnxruntime.dll`, `onnxruntime_providers_shared.dll` and `DirectML.dll` (for the Background remover's GPU device) on Windows, `libonnxruntime.so` and `libonnxruntime_providers_shared.so` on Linux, `libonnxruntime.dylib` on macOS (Apple silicon only: Microsoft ships none for Intel macOS), and their licences and third-party notices in `Licenses/`, where `sharex-tools`' build also writes the Independent JPEG Group's notice for its JPEG writer (`libjpeg-turbo_license.txt`). The packaging scripts in `packaging/` copy them and stop when one is missing. `sharex-trigger` lands beside `sharex`; on Linux `install-linux.sh`, the `.deb` and the `.rpm` also link it into `bin/` so compositor bindings find it on `PATH`, the AppImage runs it as `ShareX-….AppImage --trigger <job>`, and on macOS it is `ShareX.app/Contents/MacOS/sharex-trigger`. Without them ShareX still starts and only OCR and the Background remover report ONNX Runtime missing. Offline, set `SHAREX_ONNXRUNTIME_SKIP_DOWNLOAD=1` or `CARGO_NET_OFFLINE=true` (`cargo --offline` alone doesn't tell the build script) and point `ORT_DYLIB_PATH` at a library (debug builds only: a release build loads only the library next to it).
 
-The packaging scripts also add `packaging/ThirdPartyNotices.txt` to `Licenses/`: the licences of every crate in the executables and of the other third-party work in the packages. It is committed; after changing `Cargo.lock` or a dependency's features, run `python3 scripts/third-party-notices.py` and commit the result (`--check` fails when it is stale). On a conflict in it, take `rust`'s copy and run the script again; never hand-merge it. Code ported or data copied from elsewhere gets an entry in the script's `OTHER` list.
+The packaging scripts also write `Licenses/ThirdPartyNotices.txt` with `python3 scripts/third-party-notices.py --output <file>`: the licences of every crate in the executables and of the other third-party work in the packages, from the `Cargo.lock` being packaged. It is not committed, so a crate update needs no second commit. CI runs the script with `--check`, which fails when a crate has a notice file in a subfolder that its `NESTED` list does not cover, or no licence file and no template; fix the script in that pull request. Code ported or data copied from elsewhere gets an entry in the script's `OTHER` list.
 
 Without `-portable` (or `-sandbox`, which saves nothing) ShareX uses the real personal folder (`Documents/ShareX` or the
 path in `PersonalPath.cfg`) and writes its settings there on exit, like the C# ShareX: use `-portable` while developing.
@@ -79,26 +79,28 @@ turn of the main thread and returns a task, which cancels the window when droppe
 in a global stores its handle from the build closure (`window.window_handle().downcast()`), so a second request that
 comes before the task has finished finds it.
 
-ShareX also builds four packages patched in the public
+ShareX also builds five packages patched in the public
 [ShareX/gpui-fast](https://github.com/ShareX/gpui-fast) (see [DEPENDENCIES.md](DEPENDENCIES.md)): `gpui-fast-linux`,
-`gpui-fast`, `gpui-fast-windows` and `accesskit_atspi_common`. Cargo fetches it
+`gpui-fast`, `gpui-fast-macos`, `gpui-fast-windows` and `accesskit_atspi_common`. Cargo fetches it
 itself, with no clone or sign-in, and its source is under `~/.cargo/git/checkouts/`. The branch `sharex` is GPUI Fast at
-the tag that `gpui-fast-linux` was published from, plus one commit per patch in `crates/gpui_linux`, a row for each in its
-`PATCHES.md`, and `sharex/gpui-fast-linux/Cargo.toml`, the package ShareX builds (version `0.1.22+sharex.N`). To change it,
+the tag that `gpui-fast-linux` was published from, plus one commit per patch in `crates/gpui_platform_linux`, a row for each in its
+`PATCHES.md`, and `sharex/gpui-fast-linux/Cargo.toml`, the package ShareX builds (version `0.1.23+sharex.N`). To change it,
 commit on `sharex`, update `PATCHES.md`, raise N, run `cargo test --manifest-path sharex/gpui-fast-linux/Cargo.toml --lib`,
 then move `rev` in the root `Cargo.toml`, `GPUI_LINUX_VERSION` in `startup_log.rs` and the lock entry in a PR of its own.
 The core crate works the same way: its patches are commits in `crates/gpui`, the package ShareX builds is
-`sharex/gpui-fast/Cargo.toml` (also `0.1.22+sharex.N`, its own N), its tests run with
+`sharex/gpui-fast/Cargo.toml` (also `0.1.23+sharex.N`, its own N), its tests run with
 `cargo test --manifest-path sharex/gpui-fast/Cargo.toml --lib`, and its version is `GPUI_CORE_VERSION` in
-`startup_log.rs`. All four packages (these two and the two below) come from the same `rev`.
-The Windows platform is a third such package, `sharex/gpui-fast-windows/Cargo.toml` (also `0.1.22+sharex.N`, its own N),
-with its patches in `crates/gpui_windows`; its tests need Windows
-(`cargo test --manifest-path sharex/gpui-fast-windows/Cargo.toml --lib`).
-A crate that GPUI Fast pulls in is patched in the same repository (AGENTS.md rule 14): `sharex/accesskit_atspi_common` is
-AccessKit's published `accesskit_atspi_common` 0.19.1 (reached through `accesskit_unix`), its source in that folder,
-versioned `0.19.1+sharex.N` and tested with `cargo test --manifest-path sharex/accesskit_atspi_common/Cargo.toml`. Each of
-the two has its own `[patch.crates-io]` entry at the same `rev` (#1720, #1226), and `startup_log.rs`'s test checks that
-the lock has them.
+`startup_log.rs`. All five packages (these two and the three below) come from the same `rev`.
+The macOS platform is a third such package, `sharex/gpui-fast-macos/Cargo.toml` (also `0.1.23+sharex.N`, its own N),
+with its patches in `crates/gpui_platform_macos`; its tests need macOS
+(`cargo test --manifest-path sharex/gpui-fast-macos/Cargo.toml --lib`).
+A crate that GPUI Fast pulls in is patched in the same repository rather than a fork of its own: `sharex/accesskit_atspi_common` is
+AccessKit's published `accesskit_atspi_common` 0.21.2 (reached through `accesskit_unix`), its source in that folder,
+versioned `0.21.2+sharex.N` and tested with `cargo test --manifest-path sharex/accesskit_atspi_common/Cargo.toml`. Each of
+the two has its own `[patch.crates-io]` entry at the same `rev` (#1908, #1921, #1226), and `startup_log.rs`'s test checks that
+the lock has them. `sharex/gpui-fast-windows` is GPUI Fast's Windows crate with a backport of upstream
+longbridge/gpui-fast#268 (windows that asked for a frame while hidden were never drawn again), at the same `rev`, and the
+same test checks it. (`gpui-fast-apple` builds unpatched from crates.io as of `0.1.23`.)
 Never push `main` or a tag of that repository: a `v*` tag starts upstream's publish workflow. To move to a new GPUI Fast
 version, rebase `sharex` onto its tag, one patch at a time.
 
@@ -117,7 +119,7 @@ measures the debug and the release build and prints their medians side by side.
 
 ## UI strings and translations
 
-Every UI string is in a rust-i18n locale file (version 1 layout), one per catalog and language:
+Every UI string is in a YAML locale file, one per catalog and language:
 `crates/sharex-l10n/locales/<catalog>/<lang>.yml`, `<catalog>` one of the catalog names in `crates/sharex-l10n/build.rs`
 and `<lang>` a language code of the original ShareX catalogs (`de`, `ja-JP`, `ar-YE`). They were converted once from the
 RESX catalogs under `legacy/`, which the build no longer reads: edit the YAML files, not the RESX ones. Each file holds
@@ -137,6 +139,12 @@ To translate, by hand or with AI: give the catalog's `en.yml` and the language's
 in the language's file only, in `en.yml`'s order. Keep every `{0}`-style placeholder, the key names and the quotes. The
 build fails on a folder that is not a catalog name, a file other than `<lang>.yml`, a language `locales/main/` doesn't
 have, a key that `en.yml` doesn't have, or a translation whose placeholders differ from English.
+
+`python3 scripts/l10n-status.py` prints how many keys each language is missing (absent or empty), by catalog.
+`--lang de` lists German's missing keys with their English text (`--lang all` for every language that misses one),
+`--catalog main` limits it to one catalog, and `--check` exits with status 1 when any key is missing. The
+`every_language_translates_every_key` test in `sharex-l10n` fails while any language misses a key, so a new string
+needs its translations in the same pull request.
 
 ## Keeping `target/` small
 
@@ -162,9 +170,16 @@ old checkout. `cargo clean -p <crate>` fixes it.
 
 ## Comparing with Avalonia ShareX
 
-The C# solution (now in `legacy/`) builds with the .NET SDK and is the visual reference:
+The Rust build reads nothing from `legacy/`, which is no longer tracked: the files it embeds or ships (sounds, the logo,
+the name and emoji lists, the emoji catalog, the OCR models) are copies in the crates' own `assets/` folders and
+`crates/sharex-ocr/models`. Tests that compare with the C# sources read them at run time and skip when `legacy/` is
+missing.
+
+The C# solution builds with the .NET SDK and is the visual reference. Fetch it into `legacy/` first (git-ignored,
+the commit in `scripts/legacy.rev`, [LEGACY-DRIFT.md](LEGACY-DRIFT.md)):
 
 ```sh
+scripts/fetch-legacy.sh
 dotnet build legacy/ShareX.ImageEditor.App/ShareX.ImageEditor.App.csproj -c Release   # standalone editor
 dotnet build legacy/ShareX/ShareX.csproj -c Release                                    # full app; run with -portable -multi
 ```
@@ -177,7 +192,6 @@ cargo build -p parity --release
 target/release/parity compare reference.png port.png out/ [--threshold N] [--crop-border] [--fail]
 target/release/parity align reference.png port.png X Y W H [--range N]
 target/release/parity batch reference/ port/ out/ [--align-rows] [--crop-border]    # many screens, out/report.md
-target/release/parity publish out/ --pr N [--dry-run]                                # one sticky comment on a PR
 ```
 
 `compare` writes `side-by-side.png`, `diff.png` (the reference dimmed, differing pixels in magenta) and `overlay.png`
@@ -189,26 +203,23 @@ of up to 3 pixels from each image and prints how much it cut. `align` tries shif
 and finds layout shifts (a whole toolbar 1px off), `compare` the remaining rendering differences. More in
 [benchmarking/README.md](../../benchmarking/README.md). `batch` compares two folders of
 screenshots by file name and writes composites, zoomed crops and `report.md`; `--align-rows` stops a few pixels of
-vertical shift from marking the rest of the window as changed. `publish` posts that report to a pull request from your
-own machine (no CI minutes). A feature is checked when the remaining differences are only antialiasing of identical
-shapes.
+vertical shift from marking the rest of the window as changed. A feature is checked when the remaining differences are
+only antialiasing of identical shapes.
 
 ### At 125% and 150% on a 100% display (Windows)
 
 Neither app has a scale setting of its own on Windows: GPUI and Avalonia both take the scale from `GetDpiForWindow` and
-`GetDpiForMonitor` (`AVALONIA_GLOBAL_SCALE_FACTOR` is read on X11 only). `SHAREX_DEBUG_SCALE_FACTOR` makes one process
-see every display at another scale without changing the system's settings: a debug build of the Rust app reads it
-(`crates/sharex-ui/src/sys/windows_scale.rs`), and the C# app reads it through a .NET startup hook:
+`GetDpiForMonitor` (`AVALONIA_GLOBAL_SCALE_FACTOR` is read on X11 only). `SHAREX_DEBUG_SCALE_FACTOR` makes the Rust
+app see every display at another scale without changing the system's settings: a debug build reads it
+(`crates/sharex-ui/src/sys/windows_scale.rs`):
 
 ```sh
-dotnet build scripts/scale-override -c Release -o %TEMP%\scale-override
 set SHAREX_DEBUG_SCALE_FACTOR=1.25
 target\debug\sharex.exe -portable -multi ...
-set DOTNET_STARTUP_HOOKS=%TEMP%\scale-override\ScaleOverride.dll
-ShareX.exe -portable -multi ...
 ```
 
-Both write the same three answers over the start of `GetDpiForWindow`, `GetDpiForMonitor` and
+The repository no longer has a way to force the C# app to that scale; compare it on a display really set to it. The
+override writes three answers over the start of `GetDpiForWindow`, `GetDpiForMonitor` and
 `AdjustWindowRectExForDpi`, in that process only (x86-64). The client area is then laid out, rounded and drawn as on a
 real display at that scale; compare client areas (`PrintWindow` with `PW_CLIENTONLY`). The frame Windows draws round a
 window stays at the real scale (16 x 39 at 100% where 125% would be 18 x 47 and 150% 22 x 56), and so do the system's

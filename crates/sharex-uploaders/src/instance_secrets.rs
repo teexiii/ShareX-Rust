@@ -11,6 +11,7 @@ use crate::oauth::secrets::{SecretError, SecretStore};
 use crate::oauth::{OAuth2Info, OAuth2Token, OAuthInfo};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use sharex_l10n::{tr, uploaders as s};
 
 /// Setting names that hold a credential, matched at any depth of an instance's settings.
 pub const SECRET_KEYS: &[&str] = &[
@@ -49,6 +50,7 @@ pub const SECRET_KEYS: &[&str] = &[
     "PolrAPIKey",
     "ZeroWidthShortenerToken",
     "Client_Secret",
+    "ConsumerSecret",
     "AuthToken",
     "UserToken",
 ];
@@ -63,7 +65,7 @@ const OAUTH2_KEYS: &[&str] = &[
     "YouTubeOAuth2Info",
     "GoogleCloudStorageOAuth2Info",
 ];
-const OAUTH1_KEYS: &[&str] = &["FlickrOAuthInfo", "PhotobucketOAuthInfo"];
+const OAUTH1_KEYS: &[&str] = &["FlickrOAuthInfo"];
 
 /// The `UploadersConfig` OAuth account keys an uploader signs in with.
 pub fn oauth_keys_for(uploader: &str) -> &'static [&'static str] {
@@ -77,7 +79,6 @@ pub fn oauth_keys_for(uploader: &str) -> &'static [&'static str] {
         "YouTube" => &["YouTubeOAuth2Info"],
         "GoogleCloudStorage" => &["GoogleCloudStorageOAuth2Info"],
         "Flickr" => &["FlickrOAuthInfo"],
-        "Photobucket" => &["PhotobucketOAuthInfo"],
         _ => &[],
     }
 }
@@ -122,15 +123,13 @@ fn oauth2_ref<'a>(cfg: &'a UploadersConfig, key: &str) -> Option<&'a Option<OAut
 fn oauth1_slot<'a>(cfg: &'a mut UploadersConfig, key: &str) -> Option<&'a mut Option<OAuthInfo>> {
     Some(match key {
         "FlickrOAuthInfo" => &mut cfg.flickr_oauth_info,
-        "PhotobucketOAuthInfo" => &mut cfg.photobucket_oauth_info,
         _ => return None,
     })
 }
 
-fn oauth1_ref<'a>(cfg: &'a UploadersConfig, key: &str) -> Option<&'a Option<OAuthInfo>> {
+pub(crate) fn oauth1_ref<'a>(cfg: &'a UploadersConfig, key: &str) -> Option<&'a Option<OAuthInfo>> {
     Some(match key {
         "FlickrOAuthInfo" => &cfg.flickr_oauth_info,
-        "PhotobucketOAuthInfo" => &cfg.photobucket_oauth_info,
         _ => return None,
     })
 }
@@ -491,7 +490,13 @@ fn apply_oauth_slot(cfg: &mut UploadersConfig, base: &UploadersConfig, key: &str
                 *target = v;
             }
         };
-        set("consumer_secret", &mut info.consumer_secret, base_info.map(|b| &b.consumer_secret));
+        if let Some(v) = get("ConsumerSecret")
+            .filter(|s| !s.is_empty())
+            .or_else(|| get("consumer_secret"))
+            .or_else(|| base_info.map(|b| b.consumer_secret.clone()).filter(|s| !s.is_empty()))
+        {
+            info.consumer_secret = v;
+        }
         set("consumer_private_key", &mut info.consumer_private_key, base_info.map(|b| &b.consumer_private_key));
         set("auth_secret", &mut info.auth_secret, base_info.map(|b| &b.auth_secret));
         set("auth_verifier", &mut info.auth_verifier, base_info.map(|b| &b.auth_verifier));
@@ -527,12 +532,12 @@ pub fn try_apply_instance_to_config_with_secrets(
     let secrets = match (instance.secret_ref.as_deref(), store) {
         (None, _) => BTreeMap::new(),
         (Some(_), None) => {
-            return Err(format!("The credentials of '{}' are in a secure store that is not available.", instance.name));
+            return Err(tr(s::DestinationInstance_Store_unavailable).replace("{0}", &instance.name));
         }
         (Some(key), Some(store)) => match store.get(key) {
-            Ok(Some(_)) => load_instance_secrets(store, Some(key)).map_err(|e| format!("The credentials of '{}' could not be read: {e}", instance.name))?,
-            Ok(None) => return Err(format!("The credentials of '{}' are missing from the secure store.", instance.name)),
-            Err(e) => return Err(format!("The credentials of '{}' could not be read: {e}", instance.name)),
+            Ok(Some(_)) => load_instance_secrets(store, Some(key)).map_err(|e| tr(s::DestinationInstance_Credentials_unreadable).replace("{0}", &instance.name).replace("{1}", &e.to_string()))?,
+            Ok(None) => return Err(tr(s::DestinationInstance_Credentials_missing).replace("{0}", &instance.name)),
+            Err(e) => return Err(tr(s::DestinationInstance_Credentials_unreadable).replace("{0}", &instance.name).replace("{1}", &e.to_string())),
         },
     };
     let mut inst = instance.clone();

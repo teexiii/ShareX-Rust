@@ -9,8 +9,10 @@ use crate::config::UploadersConfig;
 use crate::custom::Interaction;
 use crate::http::Job;
 use crate::result::UploadResult;
+use crate::services::invalid_config;
 use base64::Engine;
 use rustls::pki_types::ServerName;
+use sharex_l10n::{tr, uploaders as s};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::Ordering;
@@ -52,7 +54,7 @@ impl SmtpConfig {
     /// Creates an [`SmtpConfig`] from [`UploadersConfig`] using [`SmtpSecurity::Auto`].
     pub fn from_uploaders_config(config: &UploadersConfig) -> Result<Self, String> {
         if !check_config(config) {
-            return Err("Email SMTP settings are incomplete (server, port, sender address, and password are required).".into());
+            return Err(tr(s::Email_Settings_incomplete).into());
         }
         Ok(Self {
             smtp_server: config.email_smtp_server.trim().to_string(),
@@ -91,10 +93,6 @@ pub fn check_config(config: &UploadersConfig) -> bool {
         && config.email_smtp_port <= u16::MAX as i32
         && !config.email_from.trim().is_empty()
         && !config.email_password.is_empty()
-}
-
-fn invalid_config(service_name: &str) -> String {
-    crate::services::invalid_config(service_name)
 }
 
 /// Uploads a file as an email attachment (`EmailFileUploaderService` / `Email.UploadCoreAsync`).
@@ -264,14 +262,14 @@ pub fn send_email(job: &Job, config: &SmtpConfig, message: &EmailMessage<'_>) ->
         return Ok(());
     }
     if config.smtp_server.trim().is_empty() {
-        return Err("SMTP server host is empty.".into());
+        return Err(tr(s::Email_Host_empty).into());
     }
     if config.smtp_port == 0 {
-        return Err("SMTP server port must be greater than 0.".into());
+        return Err(tr(s::Email_Port_invalid).into());
     }
 
-    let from_addr = parse_single_address(message.from).map_err(|e| format!("Invalid sender email address: {e}"))?;
-    let recipients = parse_recipient_addresses(message.to).map_err(|e| format!("Invalid recipient email address: {e}"))?;
+    let from_addr = parse_single_address(message.from).map_err(|e| tr(s::Email_Invalid_sender).replace("{0}", &e.to_string()))?;
+    let recipients = parse_recipient_addresses(message.to).map_err(|e| tr(s::Email_Invalid_recipient).replace("{0}", &e.to_string()))?;
     let ehlo_domain = extract_ehlo_domain(&from_addr);
     let raw_message = build_mime_message(message, &ehlo_domain)?;
 
@@ -293,7 +291,7 @@ pub fn send_email(job: &Job, config: &SmtpConfig, message: &EmailMessage<'_>) ->
 
     if security == SmtpSecurity::StartTls {
         if !capabilities.starttls {
-            return Err(format!("SMTP server {}:{} does not advertise STARTTLS.", config.smtp_server, config.smtp_port));
+            return Err(tr(s::Email_No_starttls).replace("{0}", &format!("{}:{}", config.smtp_server, config.smtp_port)));
         }
         send_command(&mut stream, "STARTTLS")?;
         let reply = read_reply(&mut stream)?;
@@ -616,12 +614,13 @@ pub fn dot_stuff(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-enum SmtpStream {
+/// A TCP connection, plain or wrapped in TLS (SMTP here, the upstream proxy in `proxy_relay`).
+pub(crate) enum MaybeTls {
     Plain(TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
 }
 
-impl Read for SmtpStream {
+impl Read for MaybeTls {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
@@ -630,7 +629,7 @@ impl Read for SmtpStream {
     }
 }
 
-impl Write for SmtpStream {
+impl Write for MaybeTls {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(buf),
@@ -646,6 +645,16 @@ impl Write for SmtpStream {
     }
 }
 
+impl MaybeTls {
+    /// The underlying socket.
+    pub(crate) fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &s.sock,
+        }
+    }
+}
+
 pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
@@ -653,7 +662,7 @@ pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
             let roots = rustls::RootCertStore {
                 roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
             };
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = crate::http::tls_provider();
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("default rustls protocol versions")
@@ -664,7 +673,7 @@ pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<SmtpStream, String> {
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<MaybeTls, String> {
     let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Failed to resolve SMTP host '{host}:{port}': {e}"))?
@@ -678,7 +687,7 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<SmtpStream, S
             Ok(tcp) => {
                 let _ = tcp.set_read_timeout(Some(timeout));
                 let _ = tcp.set_write_timeout(Some(timeout));
-                return Ok(SmtpStream::Plain(tcp));
+                return Ok(MaybeTls::Plain(tcp));
             }
             Err(e) => last_err = Some(e),
         }
@@ -690,13 +699,13 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<SmtpStream, S
 }
 
 fn upgrade_tls(
-    stream: SmtpStream,
+    stream: MaybeTls,
     server_host: &str,
     custom_tls: Option<Arc<rustls::ClientConfig>>,
-) -> Result<SmtpStream, String> {
+) -> Result<MaybeTls, String> {
     let tcp = match stream {
-        SmtpStream::Plain(tcp) => tcp,
-        SmtpStream::Tls(_) => return Err("SMTP stream is already TLS-encrypted.".into()),
+        MaybeTls::Plain(tcp) => tcp,
+        MaybeTls::Tls(_) => return Err("SMTP stream is already TLS-encrypted.".into()),
     };
     let tls_cfg = custom_tls.unwrap_or_else(default_tls_config);
     let server_name = ServerName::try_from(server_host.to_string())
@@ -709,7 +718,7 @@ fn upgrade_tls(
         .conn
         .complete_io(&mut tls_stream.sock)
         .map_err(|e| format!("TLS handshake with '{server_host}' failed: {e}"))?;
-    Ok(SmtpStream::Tls(Box::new(tls_stream)))
+    Ok(MaybeTls::Tls(Box::new(tls_stream)))
 }
 
 #[derive(Debug, Default)]
@@ -731,7 +740,7 @@ impl SmtpReply {
     }
 }
 
-fn send_command(stream: &mut SmtpStream, command: &str) -> Result<(), String> {
+fn send_command(stream: &mut MaybeTls, command: &str) -> Result<(), String> {
     stream
         .write_all(command.as_bytes())
         .and_then(|_| stream.write_all(b"\r\n"))
@@ -741,7 +750,7 @@ fn send_command(stream: &mut SmtpStream, command: &str) -> Result<(), String> {
 
 /// Reads an SMTP single-line or multi-line reply one byte at a time so STARTTLS never over-reads
 /// into the upcoming TLS ClientHello/ServerHello bytes.
-fn read_reply(stream: &mut SmtpStream) -> Result<SmtpReply, String> {
+fn read_reply(stream: &mut MaybeTls) -> Result<SmtpReply, String> {
     let mut code: Option<u16> = None;
     let mut lines = Vec::new();
     let mut byte = [0u8; 1];
@@ -810,7 +819,7 @@ fn expect_code(reply: &SmtpReply, expected: &[u16], stage: &str) -> Result<(), S
     }
 }
 
-fn send_ehlo(stream: &mut SmtpStream, domain: &str, allow_helo_fallback: bool) -> Result<EhloCapabilities, String> {
+fn send_ehlo(stream: &mut MaybeTls, domain: &str, allow_helo_fallback: bool) -> Result<EhloCapabilities, String> {
     send_command(stream, &format!("EHLO {domain}"))?;
     let reply = read_reply(stream)?;
     if reply.code == 250 {
@@ -845,7 +854,7 @@ fn parse_ehlo_capabilities(lines: &[String]) -> EhloCapabilities {
 }
 
 fn authenticate(
-    stream: &mut SmtpStream,
+    stream: &mut MaybeTls,
     username: &str,
     password: &str,
     caps: &EhloCapabilities,
@@ -876,7 +885,7 @@ fn authenticate(
     authenticate_login(stream, username, password)
 }
 
-fn authenticate_login(stream: &mut SmtpStream, username: &str, password: &str) -> Result<(), String> {
+fn authenticate_login(stream: &mut MaybeTls, username: &str, password: &str) -> Result<(), String> {
     send_command(stream, "AUTH LOGIN")?;
     let r1 = read_reply(stream)?;
     expect_code(&r1, &[334], "SMTP AUTH LOGIN")?;
@@ -894,7 +903,7 @@ fn authenticate_login(stream: &mut SmtpStream, username: &str, password: &str) -
 
 /// `SmtpClient.Send` reports no progress (the C# email sender has no `ProgressManager`), so the message is written in
 /// chunks only to stop when the job is cancelled.
-fn write_data(job: &Job, stream: &mut SmtpStream, payload: &[u8]) -> Result<(), String> {
+fn write_data(job: &Job, stream: &mut MaybeTls, payload: &[u8]) -> Result<(), String> {
     for chunk in payload.chunks(DATA_CHUNK_SIZE) {
         if job.is_cancelled() {
             return Ok(());

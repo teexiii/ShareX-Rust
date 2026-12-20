@@ -1,6 +1,6 @@
-//! Opening and saving flat images against the C# core: `Part6` in `scripts/photo-editor-parity/Part6.cs` writes every
-//! format from the same pixels as `tests/golden/io/cs_*`, decodes those and the Rust-written `io/rs_*`
-//! (`image_io.bin`), and dumps `FromBitmap`, the open errors and the format list (`image_io.txt`).
+//! Opening and saving flat images against the C# core: from the same pixels, C# wrote every format as
+//! `tests/golden/io/cs_*`, decoded those and the Rust-written `io/rs_*` (`image_io.bin`), and dumped `FromBitmap`, the
+//! open errors and the format list (`image_io.txt`).
 
 mod common;
 
@@ -142,7 +142,7 @@ fn flatten_onto_matches_csharp() {
     }
 }
 
-/// `Part6`'s text dump.
+/// The text dump C# wrote to `image_io.txt`.
 fn produce() -> String {
     let mut s = String::new();
     for opaque in [false, true] {
@@ -249,7 +249,7 @@ fn tiff_saves_on_every_platform() {
     assert_eq!(back.data(), &csharp.rgba[..]);
 }
 
-/// The fixtures `Part14` writes for files C# opens past a plain decoder (#754): palette TIFFs and PNGs to cut short.
+/// The fixtures written from C# for files it opens past a plain decoder (#754): palette TIFFs and PNGs to cut short.
 fn open_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/open")
 }
@@ -361,7 +361,7 @@ fn cut_off_pngs_open_as_in_csharp() {
     assert!(failures.is_empty(), "{} of {checked}:\n{}", failures.len(), failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
 }
 
-/// The fixtures `Part15` writes for BMP and GIF files cut short (#923).
+/// The fixtures written from C# for BMP and GIF files cut short (#923).
 fn cut_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cut")
 }
@@ -416,21 +416,20 @@ fn heif_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/heif")
 }
 
-/// HEIF and AVIF files (#1022), from `Part18` in `scripts/photo-editor-parity/Part18.cs`. C# opens none of them, on
-/// any platform: Skia has no codec for them and GDI+, its fallback, has none either (#1028). Here they open on
-/// Windows through WIC's HEIF decoder, to exactly the pixels C#'s fallback would hand on if its decoder were WIC (the
-/// same decoder through WPF, saved as PNG and opened with `SKBitmap.Decode`). Where a file doesn't decode (Linux,
-/// macOS, a Windows without the HEIF, HEVC or AV1 extension, a cut-off file) it fails with C#'s message. The system
-/// reports a missing codec in ways that aren't measured, so an intact file that doesn't decode counts as "no codec
-/// here"; but a codec decodes all of its files or none of them. `SHAREX_REQUIRE_HEIF_CODECS=1` (Windows with the
-/// extensions) makes every intact file have to open.
+/// HEIF and AVIF files (#1022), with goldens written from C#. C# opens none of them, on any platform: Skia has no codec
+/// for them and GDI+, its fallback, has none either (#1028). Here they open on Windows through WIC's HEIF decoder, to
+/// exactly the pixels C#'s fallback would hand on if its decoder were WIC (the same decoder through WPF, saved as PNG
+/// and opened with `SKBitmap.Decode`). Where a file doesn't decode (Linux, macOS, a Windows without the HEIF, HEVC or
+/// AV1 extension, a cut-off file) it fails with C#'s message. The system reports a missing codec in ways that aren't
+/// measured, so an intact file that doesn't decode counts as "no codec here"; but a codec decodes all of its files or
+/// none of them. `SHAREX_REQUIRE_HEIF_CODECS=1` (Windows with the extensions) makes every intact file have to open.
 #[test]
 fn heif_and_avif_open_through_the_system_codecs() {
     let goldens = read_pixels("heif.bin");
     let text = read_text("heif.txt");
     let scratch = std::env::temp_dir().join(format!("photo-editor-heif-{}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
-    // Part18's cut-off copies: half of the HEIC, the AVIF without its last 60 bytes.
+    // Cut-off copies, made as for the goldens: half of the HEIC, the AVIF without its last 60 bytes.
     for (file, keep) in [("hevc.heic", (|n: usize| n / 2) as fn(usize) -> usize), ("av1.avif", |n| n - 60)] {
         let bytes = std::fs::read(heif_dir().join(file)).unwrap();
         std::fs::write(scratch.join(format!("cut_{file}")), &bytes[..keep(bytes.len())]).unwrap();
@@ -532,4 +531,12 @@ fn a_jpeg_cut_inside_its_sos_header_does_not_open() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A damaged TIFF whose header claims 4 043 309 065 x 127 pixels (found by fuzzing) fails to open: the decoder's own
+/// buffer is checked against the limit before it is allocated, where it asked for 2 TB and aborted the app.
+#[test]
+fn a_tiff_claiming_a_huge_size_fails_instead_of_aborting() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/oversized/claims-4043309065x127.tif");
+    assert!(sharex_photo_editor::image_io::decode_image(&path).is_none());
 }

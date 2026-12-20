@@ -6,6 +6,7 @@ pub mod application;
 pub mod compat;
 pub mod history;
 pub mod hotkeys;
+pub mod photo_editor;
 pub mod task;
 pub mod transfer;
 
@@ -13,7 +14,9 @@ pub use application::{ApplicationConfig, ClipboardFormat, QuickTaskInfo, ThemeOp
 pub use history::{HistoryColumnSettings, HistorySettings, ImageHistorySettings, WindowState};
 pub use hotkeys::{HotkeySettings, HotkeysConfig};
 pub use task::*;
+pub use transfer::strip_bom;
 
+use crate::files::{file_name, with_suffix};
 use anyhow::Context;
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
@@ -315,7 +318,7 @@ fn without_refused_nulls_after<T>(
 /// unreadable is kept once. The copy is readable by its owner only, as it may hold passwords.
 pub fn preserve_unreadable(path: &Path, folder: &Path) -> anyhow::Result<PathBuf> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = file_name(path);
     let prefix = format!("{name}.unreadable-");
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
@@ -372,7 +375,7 @@ fn load_candidates<T: Default>(
             Err(e) => {
                 log::warn!("settings load failed: {}: {e:#}", candidate.display());
                 // An empty file (a save cut short) holds nothing to lose.
-                if i == 0 && std::fs::read_to_string(&candidate).map_or(true, |t| !t.trim_start_matches('\u{feff}').trim().is_empty()) {
+                if i == 0 && std::fs::read_to_string(&candidate).map_or(true, |t| !strip_bom(&t).trim().is_empty()) {
                     report.unreadable = Some(format!("{e:#}"));
                 }
             }
@@ -402,7 +405,7 @@ fn read<T>(path: &Path, parse: &mut dyn FnMut(serde_json::Value) -> anyhow::Resu
         return Ok(None);
     }
     let text = std::fs::read_to_string(path)?;
-    let text = text.trim_start_matches('\u{feff}');
+    let text = strip_bom(&text);
     if text.trim().is_empty() {
         anyhow::bail!("file is empty");
     }
@@ -558,12 +561,6 @@ fn backup_weekly(path: &Path, folder: &Path, owner_only: bool) -> anyhow::Result
     Ok(())
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,8 +700,7 @@ mod tests {
     /// `Vec` members refuse it. The file is read without those `null`s instead of being replaced by the defaults.
     #[test]
     fn a_file_with_nulls_is_read_and_one_without_is_read_exactly() {
-        let dir = std::env::temp_dir().join(format!("sharex-core-nulls-{}-{}", std::process::id(), fastrand::u64(..)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::temp_dir("nulls");
         let path = dir.join("ApplicationConfig.json");
         std::fs::write(&path, r#"{"ShowTray":false,"CustomScreenshotsPath":null,"HiddenTools":null,"FutureField":null}"#).unwrap();
         let (config, report): (ApplicationConfig, _) = load_reported(&path, None);
@@ -835,8 +831,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_file_is_reported_and_an_empty_or_missing_one_is_not() {
-        let dir = std::env::temp_dir().join(format!("sharex-core-unreadable-{}-{}", std::process::id(), fastrand::u64(..)));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::temp_dir("unreadable");
         let path = dir.join("HotkeysConfig.json");
         let backup = dir.join("Backup");
         let (_, report): (HotkeysConfig, _) = load_reported(&path, Some(&backup));
@@ -860,7 +855,7 @@ mod tests {
 
     #[test]
     fn save_and_load_with_backup() {
-        let dir = std::env::temp_dir().join(format!("sharex-core-test-{}", std::process::id()));
+        let dir = crate::test_support::temp_dir("save-load");
         let path = dir.join("ApplicationConfig.json");
         let backup = dir.join("Backup");
         let mut c = ApplicationConfig::default();
@@ -979,9 +974,9 @@ mod reference_files {
         };
         let text = std::fs::read_to_string(path).unwrap();
         let original: serde_json::Value =
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+            serde_json::from_str(strip_bom(&text)).unwrap();
         let config: ApplicationConfig =
-            serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
+            serde_json::from_str(strip_bom(&text)).unwrap();
         let written = serde_json::to_value(&config).unwrap();
         let mut diffs = Vec::new();
         diff("", &original, &written, &mut diffs);

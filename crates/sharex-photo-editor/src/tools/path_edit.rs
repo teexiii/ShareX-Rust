@@ -1,13 +1,12 @@
 //! The anchor point, Path Selection and Direct Selection tools (`Tools/PathEditTools.cs`).
 
-use std::any::Any;
 
 use sharex_l10n::photo_editor as s;
 use sharex_l10n::tr;
 
 use super::path::{
-    Freshness, HeldAnchor, HeldSub, PathTarget, PathToolMode, activate_work_path, draw_path, path_changed, path_mut, path_of, path_operation,
-    path_operation_buttons, peek_target, target, tolerance,
+    Freshness, HeldAnchor, HeldSub, PathTarget, PathToolMode, activate_work_path, add_anchor, delete_anchor, draw_path, make_corner, path_changed,
+    path_mut, path_of, path_operation, path_operation_buttons, peek_target, target, tolerance,
 };
 use super::{EditorHost, Key, Modifiers, OptionValue, Overlay, OverlayPen, Tool, ToolCursor, ToolId, ToolInput, ToolOption, base_key_down, drag_rect, push_history};
 use crate::document::PhotoDocument;
@@ -126,20 +125,12 @@ impl Tool for AnchorPointTool {
         match self.id {
             ToolId::AddAnchorPoint => {
                 if let Some(hit) = path.hit_segment(input.doc, tol) {
-                    path_mut(host, t).unwrap().insert_anchor(hit.sub_path, hit.index, hit.t);
-                    path_changed(host);
-                    push_history(host, tr(s::PathEditTools_AddAnchorPoint));
+                    add_anchor(host, t, hit);
                 }
             }
             ToolId::DeleteAnchorPoint => {
                 if let Some(hit) = path.hit_anchor(input.doc, tol) {
-                    let p = path_mut(host, t).unwrap();
-                    p.sub_paths[hit.sub_path].anchors.remove(hit.index);
-                    if p.sub_paths[hit.sub_path].anchors.len() < 2 {
-                        p.sub_paths.remove(hit.sub_path);
-                    }
-                    path_changed(host);
-                    push_history(host, tr(s::PathEditTools_DeleteAnchorPoint));
+                    delete_anchor(host, t, hit);
                 }
             }
             _ => {
@@ -150,16 +141,7 @@ impl Tool for AnchorPointTool {
                 }
                 if let Some(hit) = path.hit_anchor(input.doc, tol) {
                     let mut held = HeldAnchor::new(host.document().unwrap(), t, hit.sub_path, hit.index).unwrap();
-                    let a = held.get(host.document().unwrap()).unwrap();
-                    if a.has_in() || a.has_out() {
-                        held.edit(host, |a| {
-                            a.r#in = a.point;
-                            a.out = a.point;
-                            a.smooth = false;
-                        });
-                        path_changed(host);
-                        push_history(host, tr(s::PathEditTools_ConvertPoint));
-                    } else {
+                    if !make_corner(host, &mut held) {
                         self.converting = Some(held);
                         self.part = 0;
                     }
@@ -204,12 +186,6 @@ impl Tool for AnchorPointTool {
         draw_path(host, overlay, None, &self.fresh);
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 /// A boolean operation of Path Selection's Combine buttons (`SKPathOp`).
@@ -552,8 +528,8 @@ impl Tool for PathSelectionTool {
         let mut options = vec![
             ToolOption::Button { id: "combine", text: tr(s::PathEditTools_Combine).into(), tooltip: Some(tr(s::PathEditTools_CombineTip).into()) },
             ToolOption::Button { id: "subtract", text: tr(s::BlendModes_Subtract).into(), tooltip: Some(tr(s::PathEditTools_SubtractTip).into()) },
-            ToolOption::Button { id: "intersect", text: tr(s::PathEditTools_Intersect).into(), tooltip: None },
-            ToolOption::Button { id: "exclude", text: tr(s::PathEditTools_Exclude).into(), tooltip: None },
+            ToolOption::button("intersect", tr(s::PathEditTools_Intersect)),
+            ToolOption::button("exclude", tr(s::PathEditTools_Exclude)),
         ];
         path_operation_buttons(&mut options);
         options
@@ -571,12 +547,6 @@ impl Tool for PathSelectionTool {
         }
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 /// The Direct Selection tool (`DirectSelectionTool`): selects anchors and handles (Shift adds, a drag on empty
@@ -806,12 +776,6 @@ impl Tool for DirectSelectionTool {
         path_operation(host, id);
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
 }
 
 #[cfg(test)]

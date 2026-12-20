@@ -28,12 +28,9 @@ pub const HOSTR_UPLOAD_URL: &str = "https://api.hostr.co/file";
 
 use crate::http::basic_auth_header;
 
-fn share_x_user_agent() -> String {
-    format!("ShareX/{}", sharex_core::settings::SHAREX_VERSION)
-}
-
+/// Sends a file as `multipart/form-data` (`SendRequestFile`).
 #[allow(clippy::too_many_arguments)]
-fn send_file(
+pub(crate) fn send_file(
     job: &Job,
     result: &mut UploadResult,
     url: &str,
@@ -46,9 +43,7 @@ fn send_file(
     let body = Body::Multipart(Multipart::new(args).file(form_name, file_name, data));
     match http::request(job, &mut result.errors, Method::Post, url, headers, body) {
         Some(r) => {
-            result.set_response(&r);
-            result.is_success = r.is_success();
-            result.response_info = Some(r);
+            result.is_success = result.record_response(r);
             result.is_success
         }
         None => false,
@@ -102,7 +97,7 @@ pub fn puush_at(job: &Job, api_key: &str, data: Arc<[u8]>, file_name: &str, api_
     }
     let args = vec![
         ("k".to_string(), api_key.to_string()),
-        ("z".to_string(), share_x_user_agent()),
+        ("z".to_string(), http::user_agent()),
     ];
     let upload_url = url::combine(api_base, "up");
     if !send_file(job, &mut result, &upload_url, &[], "f", file_name, data, args) {
@@ -136,7 +131,7 @@ pub fn puush_login_at(job: &Job, email: &str, password: &str, api_base: &str) ->
     let args = vec![
         ("e".to_string(), email.to_string()),
         ("p".to_string(), password.to_string()),
-        ("z".to_string(), share_x_user_agent()),
+        ("z".to_string(), http::user_agent()),
     ];
     let mut errors = Vec::new();
     let resp = http::request(&job.without_progress(), &mut errors, Method::Post, &url::combine(api_base, "auth"), &[], Body::Multipart(Multipart::new(args)))?;
@@ -158,7 +153,7 @@ pub fn puush_delete_at(job: &Job, api_key: &str, id: &str, api_base: &str) -> bo
     let args = vec![
         ("k".to_string(), api_key.to_string()),
         ("i".to_string(), id.to_string()),
-        ("z".to_string(), share_x_user_agent()),
+        ("z".to_string(), http::user_agent()),
     ];
     let mut errors = Vec::new();
     let Some(resp) = http::request(&job.without_progress(), &mut errors, Method::Post, &url::combine(api_base, "del"), &[], Body::Multipart(Multipart::new(args))) else {
@@ -176,8 +171,8 @@ pub fn puush_delete_at(job: &Job, api_key: &str, id: &str, api_base: &str) -> bo
 // ---- MediaFire (`MediaFire.cs`) ----
 
 pub fn mediafire(job: &Job, config: &UploadersConfig, data: Arc<[u8]>, file_name: &str) -> UploadResult {
-    let app_id = option_env!("SHAREX_MEDIAFIRE_APP_ID").unwrap_or("");
-    let api_key = option_env!("SHAREX_MEDIAFIRE_API_KEY").unwrap_or("");
+    let app_id = crate::api_keys::MEDIAFIRE_APP_ID;
+    let api_key = crate::api_keys::MEDIAFIRE_API_KEY;
     mediafire_at(
         job,
         config,
@@ -398,7 +393,7 @@ fn mediafire_next_key(secret_key: i64) -> i64 {
 // ---- SendSpace (`SendSpace.cs`, `SendSpaceManager.cs`) ----
 
 pub fn sendspace(job: &Job, config: &UploadersConfig, data: Arc<[u8]>, file_name: &str) -> UploadResult {
-    let api_key = option_env!("SHAREX_SENDSPACE_KEY").unwrap_or("");
+    let api_key = crate::api_keys::SENDSPACE_KEY;
     sendspace_at(job, config, data, file_name, api_key, SENDSPACE_API_URL)
 }
 
@@ -908,7 +903,7 @@ pub fn plik_at(job: &Job, settings: &PlikSettings, data: Arc<[u8]>, file_name: &
         Method::Post,
         &format!("{base_url}/upload"),
         &headers,
-        Body::Bytes(meta_req.to_string().into_bytes(), Some("application/json".into())),
+        Body::json(meta_req.to_string()),
     ) else {
         return result;
     };

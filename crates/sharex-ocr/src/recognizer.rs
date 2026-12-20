@@ -37,7 +37,7 @@ struct LineImage {
 
 impl TextRecognizer {
     pub fn new(environment: &ort::environment::Environment, model_folder: &Path) -> anyhow::Result<Self> {
-        let config = ModelConfig::load(&model_folder.join("inference.yml"))?;
+        let config = ModelConfig::load(&model_folder.join(crate::CONFIG_FILE_NAME))?;
         let dictionary = config.list("character_dict");
         if dictionary.is_empty() {
             bail!("The OCR recognition model configuration has no character dictionary.");
@@ -47,7 +47,12 @@ impl TextRecognizer {
         characters.extend(dictionary);
         characters.push(" ".to_owned());
         let shape = config.list("image_shape");
-        let dimension = |i: usize, default: usize| if shape.len() == 3 { shape[i].parse().unwrap_or(default) } else { default };
+        // A damaged configuration in the models folder keeps the default: a height of 0 made the line crops' widths
+        // `clamp(1, 0)` (a panic), and a huge one asked for more memory than there is.
+        let dimension = |i: usize, default: usize| {
+            let value = if shape.len() == 3 { shape[i].parse().unwrap_or(default) } else { default };
+            if (1..=MAX_INPUT_WIDTH).contains(&value) { value } else { default }
+        };
         let session = Session::builder(environment)?.commit_from_file(crate::model_path(model_folder)?)?;
         Ok(Self { session, input_height: dimension(1, 48), min_input_width: dimension(2, 320), characters })
     }
@@ -78,8 +83,14 @@ impl TextRecognizer {
         let input = Tensor::from_array(([batch.len(), 3, height, input_width], input))?;
         let outputs = self.session.run(ort::inputs![input])?;
         let (shape, probabilities) = outputs[0].try_extract_tensor::<f32>()?;
-        let steps = shape[1] as usize;
-        let classes = shape[2] as usize;
+        // A model of another kind in the models folder gives another shape: an error, not a panic.
+        let &[_, steps, classes] = &shape[..] else {
+            anyhow::bail!("the text recognition model returned an output of shape {shape:?}, not class scores");
+        };
+        let (steps, classes) = (usize::try_from(steps).unwrap_or(0), usize::try_from(classes).unwrap_or(0));
+        if classes == 0 || steps.checked_mul(classes).and_then(|n| n.checked_mul(batch.len())).is_none_or(|n| n > probabilities.len()) {
+            anyhow::bail!("the text recognition model returned an output of shape {shape:?}, not class scores");
+        }
         for (i, &line_index) in batch.iter().enumerate() {
             let start = i * steps * classes;
             results[line_index] = decode(&self.characters, &probabilities[start..start + steps * classes], steps, classes);

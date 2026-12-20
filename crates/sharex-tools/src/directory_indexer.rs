@@ -66,10 +66,8 @@ use chrono::{DateTime, Utc};
 /// `Links.Website` (`legacy/ShareX.HelpersLib/Links.cs`), where both footers point.
 pub const WEBSITE: &str = "https://getsharex.com";
 
-/// Legacy's embedded style sheet (`ShareX.Tools.DirectoryIndexer.IndexerDefault.css`), kept
-/// where legacy keeps it: in the tree under `legacy/`, embedded at compile time.
-const DEFAULT_CSS: &str =
-    include_str!("../../../legacy/ShareX.Tools/Tools/DirectoryIndexer/IndexerDefault.css");
+/// The C# app's embedded style sheet (`ShareX.Tools.DirectoryIndexer.IndexerDefault.css`), embedded at compile time.
+const DEFAULT_CSS: &str = include_str!("../assets/IndexerDefault.css");
 
 /// `Enums.cs`'s `IndexerOutput`: which formatter `Indexer.Index` dispatches to. The order is
 /// legacy's declaration order; the window lists the choices in its own order
@@ -773,7 +771,7 @@ fn index_json(folder_path: &str, settings: &IndexerSettings) -> Result<String> {
     if settings.create_parseable_json {
         json_folder_parseable(&mut out, &folder_info, settings, 1);
     } else {
-        json_folder_simple(&mut out, &folder_info, settings, 1);
+        json_folder_simple(&mut out, &folder_info, 1);
     }
     out.push('\n');
     out.push('}');
@@ -871,12 +869,7 @@ fn json_folder_parseable(
 /// and whose array holds each sub folder as an object followed by each file name. Folder names
 /// are not unique in general, so duplicate property names are written as they come, like
 /// Newtonsoft's writer does. A folder with nothing in it is an empty array, written inline.
-fn json_folder_simple(
-    out: &mut String,
-    dir: &FolderInfo,
-    settings: &IndexerSettings,
-    level: usize,
-) {
+fn json_folder_simple(out: &mut String, dir: &FolderInfo, level: usize) {
     json_member_sep(out, level, true);
     out.push_str(&json_string(dir.folder_name()));
     if dir.folders.is_empty() && dir.files.is_empty() {
@@ -889,7 +882,7 @@ fn json_folder_simple(
     for sub in &dir.folders {
         json_member_sep(out, element_level, element_first);
         out.push('{');
-        json_folder_simple(out, sub, settings, element_level + 1);
+        json_folder_simple(out, sub, element_level + 1);
         json_close(out, element_level, '}');
         element_first = false;
     }

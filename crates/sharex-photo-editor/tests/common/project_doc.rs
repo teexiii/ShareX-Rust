@@ -1,5 +1,5 @@
-//! The document `Part5.Build` makes (`scripts/photo-editor-parity/Part5.cs`), and `Part5.DumpProject`'s dump of what a
-//! project holds. Shared by `tests/project.rs` and the `write_project_golden` example.
+//! The document the project goldens hold, built as C# built it, and the dump of what a project holds, as C# printed
+//! it. Shared by `tests/project.rs`, `tests/transforms.rs` and `tests/vector.rs`.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -14,22 +14,10 @@ use sharex_photo_editor::{
     SmartObjectContent, SubPath, TextAlignment, TextAntiAlias, TextContent, VectorPath,
 };
 
-use super::{b, dump_document, gradient as dump_gradient, hash, mask_sized, pixmap, rgba, surface};
+use super::{b, dump_document, f, p, r, gradient as dump_gradient, hash, mask_sized, pixmap, rgba, surface};
 
 const W: i32 = 20;
 const H: i32 = 14;
-
-fn f(v: f32) -> String {
-    v.to_string()
-}
-
-fn p(v: Point) -> String {
-    format!("{},{}", f(v.x), f(v.y))
-}
-
-fn r(v: Rect) -> String {
-    format!("{},{},{},{}", f(v.left), f(v.top), f(v.right), f(v.bottom))
-}
 
 fn c(v: Color) -> String {
     v.to_hex(true)
@@ -39,7 +27,7 @@ fn co(v: Option<Color>) -> String {
     v.map_or("-".into(), c)
 }
 
-/// `Part2.SamplePath`.
+/// A sample path: a closed contour with smooth and corner anchors, and an open one.
 pub fn sample_path() -> VectorPath {
     let pt = Point::new;
     let a = SubPath::new(vec![
@@ -64,7 +52,7 @@ pub fn dump_path(path: &VectorPath) -> String {
     s
 }
 
-/// `Part3.Gradient`.
+/// A three-stop test gradient.
 fn test_gradient(t: GradientType, reverse: bool, angle: f32) -> GradientDefinition {
     GradientDefinition {
         name: "Test".into(),
@@ -80,7 +68,7 @@ fn test_gradient(t: GradientType, reverse: bool, angle: f32) -> GradientDefiniti
     }
 }
 
-/// `Part5.Build`.
+/// The document saved to the project goldens.
 pub fn build() -> PhotoDocument {
     let mut doc = PhotoDocument::with_options(W, H, 96.0, false, None);
     doc.title = "Test".into();
@@ -271,7 +259,7 @@ fn adjustment(a: &AdjustmentSettings) -> String {
     )
 }
 
-/// `Part5.DumpProject`.
+/// What a project holds, as C# dumped it.
 pub fn dump(doc: &PhotoDocument) -> String {
     let mut s = dump_document(doc);
     let active = doc.active_layer.and_then(|id| doc.find_layer(id)).map_or("-".to_string(), |l| format!("\"{}\"", l.name));

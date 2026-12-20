@@ -2,7 +2,7 @@
 
 use crate::config::{UploadersConfig, YouTubeVideoPrivacy};
 use crate::http::{self, Body, Job, Method};
-use crate::oauth::oauth2::{self, GOOGLE_TOKEN_ENDPOINT, OAuth2ClientConfig};
+use crate::oauth::oauth2::{self, OAuth2ClientConfig};
 use crate::oauth::{OAuth2Info, google_oauth2_config};
 use crate::custom::{Interaction, YouTubeVideoOptions};
 use crate::result::UploadResult;
@@ -17,17 +17,6 @@ pub const SCOPE: &str = "https://www.googleapis.com/auth/youtube.upload https://
 /// Returns the standard Google OAuth 2.0 client configuration for YouTube.
 pub fn oauth2_config() -> OAuth2ClientConfig {
     google_oauth2_config(SCOPE)
-}
-
-fn oauth2_config_for(api_base: &str) -> OAuth2ClientConfig {
-    let mut cfg = oauth2_config();
-    if api_base != API_BASE {
-        cfg.token_endpoint = format!("{}/token", api_base.trim_end_matches('/'));
-        cfg.user_info_endpoint = Some(format!("{}/oauth2/v3/userinfo", api_base.trim_end_matches('/')));
-    } else {
-        cfg.token_endpoint = GOOGLE_TOKEN_ENDPOINT.into();
-    }
-    cfg
 }
 
 use crate::config::de_null_default;
@@ -96,22 +85,6 @@ pub struct YouTubeVideoStatusUpload {
     pub privacy_status: YouTubeVideoPrivacy,
 }
 
-fn check_auth(
-    job: &Job,
-    errors: &mut Vec<String>,
-    auth: Option<&mut OAuth2Info>,
-    oauth_cfg: &OAuth2ClientConfig,
-) -> Option<(String, String)> {
-    let Some(info) = auth else {
-        errors.push(tr(s::UploaderErrors_Service_login_is_required).replace("{0}", "YouTube"));
-        return None;
-    };
-    if !oauth2::ensure_authorized(job, errors, info, oauth_cfg, Some("YouTube")) {
-        return None;
-    }
-    info.bearer_header()
-}
-
 /// The options a YouTube upload starts from (`UploadCoreAsync`): the file name without its extension as the title,
 /// no description, and the configured visibility.
 pub fn default_options(file_name: &str, privacy: YouTubeVideoPrivacy) -> YouTubeVideoOptions {
@@ -172,7 +145,7 @@ pub fn upload_at(
     api_base: &str,
     interaction: &dyn Interaction,
 ) -> UploadResult {
-    let oauth_cfg = oauth2_config_for(api_base);
+    let oauth_cfg = oauth2::google_oauth2_config_at(SCOPE, api_base);
     upload_with_oauth_at(job, config, auth, &oauth_cfg, data, file_name, api_base, interaction)
 }
 
@@ -189,7 +162,7 @@ pub fn upload_with_oauth_at(
     interaction: &dyn Interaction,
 ) -> UploadResult {
     let mut result = UploadResult::default();
-    let Some(bearer) = check_auth(job, &mut result.errors, auth, oauth_cfg) else {
+    let Some(bearer) = oauth2::authorized_bearer(job, &mut result.errors, auth, oauth_cfg, "YouTube") else {
         return result;
     };
 
@@ -215,9 +188,7 @@ pub fn upload_with_oauth_at(
         return result;
     };
 
-    result.set_response(&resp);
-    let ok = resp.is_success();
-    result.response_info = Some(resp);
+    let ok = result.record_response(resp);
     if !ok {
         return result;
     }
@@ -254,58 +225,8 @@ pub fn upload_with_oauth_at(
 mod tests {
     use super::*;
     use crate::oauth::{OAuth2Token, OAuthUserInfo};
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
     use std::sync::Mutex;
-    use std::thread;
-
-    fn serve_sequence(responses: Vec<(&'static str, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let rec = recorded.clone();
-        thread::spawn(move || {
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 4096];
-                let mut content_length = None;
-                let mut header_end = None;
-                loop {
-                    let n = stream.read(&mut tmp).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&tmp[..n]);
-                    if header_end.is_none()
-                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        header_end = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&buf[..pos]);
-                        for line in head.lines() {
-                            if let Some((k, v)) = line.split_once(':')
-                                && k.eq_ignore_ascii_case("content-length")
-                            {
-                                content_length = v.trim().parse::<usize>().ok();
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end
-                        && buf.len() >= end + content_length.unwrap_or(0)
-                    {
-                        break;
-                    }
-                }
-                rec.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(reply.as_bytes());
-            }
-        });
-        (format!("http://{addr}"), recorded)
-    }
+    use crate::test_server::serve_sequence;
 
     fn valid_oauth(access_token: &str, refresh_token: &str, expire_date: &str) -> OAuth2Info {
         OAuth2Info {
@@ -381,13 +302,6 @@ mod tests {
     struct Answer(Option<YouTubeVideoOptions>, Mutex<Vec<YouTubeVideoOptions>>);
 
     impl Interaction for Answer {
-        fn input_box(&self, _: &str, default: &str) -> Option<String> {
-            Some(default.into())
-        }
-        fn select(&self, values: &[String]) -> Option<String> {
-            values.first().cloned()
-        }
-        fn output_box(&self, _: &str, _: &str) {}
         fn youtube_video_options(&self, options: &YouTubeVideoOptions) -> Option<YouTubeVideoOptions> {
             self.1.lock().unwrap().push(options.clone());
             self.0.clone()

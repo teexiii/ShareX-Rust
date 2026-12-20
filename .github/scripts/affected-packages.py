@@ -4,11 +4,10 @@
 Usage: affected-packages.py <base-commit> <head-commit>
 
 Prints `--workspace` when a change can reach every package (the root Cargo.toml or Cargo.lock, the toolchain or cargo
-config, or the CI files). A file in legacy/ counts for the packages that build from it: the OCR models for
-sharex-ocr, and a file a package's source names (`include_bytes!`, `include_str!`).
-Other files outside a package (docs) are ignored. Otherwise prints `-p <name>` for each package that changed plus every
-workspace package that depends on one of them, directly or not (normal, dev and build dependencies). Prints nothing
-when no package changed.
+config, the CI files, or scripts/legacy.rev, the C# app the tests compare with). Other files outside a package (docs)
+are ignored, except the ones a package reads across a package boundary (EXTRA_TOUCHED). Otherwise prints
+`-p <name>` for each package that changed plus every workspace package that depends on one of them, directly or not
+(normal, dev and build dependencies). Prints nothing when no package changed.
 """
 
 import json
@@ -18,10 +17,28 @@ from pathlib import Path
 
 
 # Changes here can affect every package.
-GLOBAL_FILES = {"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".github/workflows/rust.yml"}
+GLOBAL_FILES = {
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+    ".github/workflows/rust.yml",
+    "scripts/legacy.rev",
+    "scripts/fetch-legacy.sh",
+    "crates/profile_dirs.rs",
+}
 GLOBAL_DIRS = (".cargo/", ".github/scripts/")
-# Folders of legacy/ a package's build script reads.
-LEGACY_DIRS = {"legacy/ShareX.OCR/Models/": "sharex-ocr"}
+
+# Files a package reads with include_str! or include_bytes! from outside its own directory, where no dependency
+# edge leads back to it, so the reverse-dependency walk below cannot reach the reader on its own. A path ending
+# in `/` is a directory prefix. Without these, renaming the file or a key in it leaves CI green and breaks the
+# reader's next build instead.
+EXTRA_TOUCHED = {
+    # sharex-uploaders' api_keys test checks the script sets exactly the SHAREX_* keys the module reads.
+    "scripts/api-keys-env.ps1": {"sharex-uploaders"},
+    # sharex-nsh-app embeds the native messaging host manifests without depending on the host.
+    "crates/sharex-native-messaging-host/assets/": {"sharex-nsh-app"},
+}
 
 
 def run(*args: str) -> str:
@@ -38,25 +55,18 @@ def main() -> int:
     packages = [p for p in meta["packages"] if p["id"] in members]
     # `as_posix`: git names files with `/`, also on Windows.
     dirs = {Path(p["manifest_path"]).parent.resolve().relative_to(root.resolve()).as_posix(): p["name"] for p in packages}
-    sources: dict[str, str] = {}
-
-    def source_of(d: str) -> str:
-        if d not in sources:
-            sources[d] = "\n".join(f.read_text(encoding="utf-8", errors="replace") for f in (root / d).rglob("*.rs"))
-        return sources[d]
 
     touched: set[str] = set()
     for path in changed:
         if path in GLOBAL_FILES or path.startswith(GLOBAL_DIRS):
             print("--workspace")
             return 0
-        if path.startswith("legacy/"):
-            touched.update(name for prefix, name in LEGACY_DIRS.items() if path.startswith(prefix))
-            touched.update(name for d, name in dirs.items() if path in source_of(d))
-            continue
         owner = next((name for d, name in dirs.items() if path.startswith(d + "/")), None)
         if owner is not None:
             touched.add(owner)
+        for extra, readers in EXTRA_TOUCHED.items():
+            if path == extra or (extra.endswith("/") and path.startswith(extra)):
+                touched.update(readers)
 
     # Reverse dependencies among workspace packages (path dependencies only, which is how the workspace links).
     dependants: dict[str, set[str]] = {p["name"]: set() for p in packages}

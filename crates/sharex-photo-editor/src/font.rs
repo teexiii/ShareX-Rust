@@ -13,7 +13,7 @@ use std::path::Path as FilePath;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::fontdb::{self, Database, Family, Query, Source, Stretch, Style, Weight};
-use cosmic_text::ttf_parser::{Face, GlyphId, OutlineBuilder, RawFace, Tag};
+use ttf_parser::{Face, GlyphId, OutlineBuilder, RawFace, Tag};
 use tiny_skia::{Path, PathBuilder, Stroke};
 
 use crate::geometry::Point;
@@ -378,7 +378,7 @@ fn glyph_path_cache() -> &'static Mutex<HashMap<GlyphPathKey, Option<Arc<Path>>>
 /// of their tags, leaving out `FFTM` and `DSIG` and zeroing `checkSumAdjustment`, `created` and `modified` in `head` and
 /// `bhed`. A tag the directory lists twice counts once, with its first table. `None` (C#'s "-") where no table is
 /// left or one can't be read: empty, or past the end of the file (`TryGetTableData` fails then).
-/// `scripts/photo-editor-parity/linux/Part19.cs` computes it the same way for the face C# drew with.
+/// The Linux glyph goldens hold it, computed the same way, for the face C# drew with.
 fn face_fingerprint(mut tables: Vec<(u32, Option<&[u8]>)>) -> Option<u64> {
     const HASH: u64 = 0xcbf2_9ce4_8422_2325;
     let fnv = |h: u64, bytes: &[u8]| bytes.iter().fold(h, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
@@ -642,7 +642,13 @@ impl Font {
                 .into_iter()
                 .map(|(glyph, key)| {
                     let mut one = PathBuilder::new();
-                    let mut sink = Sink { pb: &mut one, x: 0.0, y: 0.0, scale, skew: self.skew_x };
+                    let skew = self.skew_x;
+                    // Font units (y up) to pixels (y down) around the baseline origin.
+                    let p = |x: f32, y: f32| {
+                        let (px, py) = (x * scale, -y * scale);
+                        (px + skew * py, py)
+                    };
+                    let mut sink = MapSink { pb: &mut one, p };
                     face.outline_glyph(glyph, &mut sink);
                     let path = one.finish().map(|p| if self.embolden { embolden(&p, bold_width) } else { p }).map(Arc::new);
                     (glyph.0, key, path)
@@ -849,23 +855,19 @@ impl Font {
     }
 }
 
-/// Turns font units (y up) into pixels (y down) around a baseline origin.
-struct Sink<'a> {
-    pb: &'a mut PathBuilder,
-    x: f32,
-    y: f32,
-    scale: f32,
-    skew: f32,
+/// Builds a glyph outline into a path, each point (font units, y up) mapped by `p`.
+pub(crate) struct MapSink<'a, F: Fn(f32, f32) -> (f32, f32)> {
+    pub pb: &'a mut PathBuilder,
+    pub p: F,
 }
 
-impl Sink<'_> {
+impl<F: Fn(f32, f32) -> (f32, f32)> MapSink<'_, F> {
     fn p(&self, x: f32, y: f32) -> (f32, f32) {
-        let (px, py) = (x * self.scale, -y * self.scale);
-        (self.x + px + self.skew * py, self.y + py)
+        (self.p)(x, y)
     }
 }
 
-impl OutlineBuilder for Sink<'_> {
+impl<F: Fn(f32, f32) -> (f32, f32)> OutlineBuilder for MapSink<'_, F> {
     fn move_to(&mut self, x: f32, y: f32) {
         let (x, y) = self.p(x, y);
         self.pb.move_to(x, y);

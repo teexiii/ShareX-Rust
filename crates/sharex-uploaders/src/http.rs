@@ -95,6 +95,14 @@ impl ResponseInfo {
         (200..300).contains(&self.status)
     }
 
+    /// The body parsed as JSON, or `None` when the status is not a success or the body does not parse.
+    pub fn json_if_success<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
+        if !self.is_success() {
+            return None;
+        }
+        serde_json::from_str(&self.text).ok()
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
@@ -120,6 +128,16 @@ pub enum Body {
 }
 
 impl Body {
+    /// A JSON request body (`application/json`).
+    pub fn json(bytes: impl Into<Vec<u8>>) -> Self {
+        Self::Bytes(bytes.into(), Some("application/json".into()))
+    }
+
+    /// An `application/x-www-form-urlencoded` body of `args` (`URLHelpers.CreateQueryString`).
+    pub fn form(args: &[(String, String)]) -> Self {
+        Self::Bytes(crate::url::query_string(args, false).into_bytes(), Some("application/x-www-form-urlencoded".into()))
+    }
+
     /// Builds a `multipart/related` body (`CreateRelatedMultipartContent`) for JSON metadata + file bytes.
     pub fn multipart_related(metadata_json: impl Into<String>, file_name: &str, data: Arc<[u8]>) -> Self {
         Self::MultipartRelated {
@@ -852,6 +870,15 @@ struct ClientProxy {
     resolver: Option<Ipv6ProxyResolver>,
 }
 
+/// The crypto provider of every TLS connection the uploaders make (SMTP, FTPS, https proxies).
+///
+/// rustls 0.23.48 deprecated its *ring* provider for lacking post-quantum key exchange; the default one, aws-lc-rs,
+/// needs CMake and NASM to build on Windows. Kept in one place so that move is a one-line change.
+pub fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// The roots an https proxy's certificate is checked against: the web roots, as for an upload
 /// target's (ureq's own). Tests put their own authority here.
 fn proxy_tls_config() -> Arc<rustls::ClientConfig> {
@@ -911,8 +938,13 @@ fn agent(proxy_url: Option<&str>, follow: bool, timeout: Option<Duration>) -> an
     Ok(client)
 }
 
+/// The `User-Agent` every request sends (`ShareX/<version>`).
+pub(crate) fn user_agent() -> String {
+    format!("ShareX/{}", sharex_core::settings::SHAREX_VERSION)
+}
+
 fn new_agent(proxy_url: Option<&str>, follow: bool, timeout: Option<Duration>) -> anyhow::Result<Client> {
-    let mut builder = ureq::AgentBuilder::new().user_agent(&format!("ShareX/{}", sharex_core::settings::SHAREX_VERSION));
+    let mut builder = ureq::AgentBuilder::new().user_agent(&user_agent());
     if let Some(timeout) = timeout {
         // ureq's overall deadline: connecting, redirects and reading the body all count against it.
         builder = builder.timeout(timeout);
@@ -1148,11 +1180,17 @@ fn content_disposition_file_name(header: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn open_download(job: &Job, url: &str) -> anyhow::Result<(ProgressReader<Box<dyn Read + Send + Sync>>, u64)> {
+fn open_download(job: &Job, url: &str, timeout: Option<Duration>) -> anyhow::Result<(ProgressReader<Box<dyn Read + Send + Sync>>, u64)> {
     if job.is_cancelled() {
         anyhow::bail!("cancelled");
     }
-    let response = match download_request(job, "GET", url)?.call() {
+    let mut request = download_request(job, "GET", url)?;
+    // The deadline of the whole request, so that a server that accepts the connection and never answers does
+    // not hold the thread for ever.
+    if let Some(timeout) = timeout {
+        request = request.timeout(timeout);
+    }
+    let response = match request.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, r)) => anyhow::bail!("Response status code does not indicate success: {code} ({}).", r.status_text()),
         Err(e) => return Err(e.into()),
@@ -1167,7 +1205,27 @@ fn open_download(job: &Job, url: &str) -> anyhow::Result<(ProgressReader<Box<dyn
 
 /// Downloads `url` into memory up to `max_bytes`, stopping when the job is cancelled or the limit is exceeded.
 pub fn download_bytes(job: &Job, url: &str, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
-    let (mut reader, length) = open_download(job, url)?;
+    let (reader, length) = open_download(job, url, None)?;
+    download_reader_to_end(job, reader, length, max_bytes)
+}
+
+/// Downloads `url` into memory up to `max_bytes`, with a deadline, stopping when the job is cancelled or the
+/// limit is exceeded.
+///
+/// This is the download of a file that may be big and that must not hold a thread for ever: the deadline covers
+/// the whole request, the answer and the bytes that are read.
+pub fn download_bytes_with_timeout(job: &Job, url: &str, max_bytes: usize, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+    let (reader, length) = open_download(job, url, Some(timeout))?;
+    download_reader_to_end(job, reader, length, max_bytes)
+}
+
+/// Reads a download into memory, up to `max_bytes`.
+fn download_reader_to_end(
+    job: &Job,
+    mut reader: ProgressReader<Box<dyn Read + Send + Sync>>,
+    length: u64,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
     if length > max_bytes as u64 {
         anyhow::bail!("Response exceeds maximum allowed size of {max_bytes} bytes ({length} bytes).");
     }
@@ -1201,7 +1259,7 @@ pub fn download_bytes(job: &Job, url: &str, max_bytes: usize) -> anyhow::Result<
 /// cancelled.
 /// A failed download leaves no file behind.
 pub fn download_file(job: &Job, url: &str, path: &std::path::Path) -> anyhow::Result<()> {
-    let (mut reader, _) = open_download(job, url)?;
+    let (mut reader, _) = open_download(job, url, None)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -1749,7 +1807,7 @@ mod tests {
         params.subject_alt_names = vec![rcgen::SanType::IpAddress("127.0.0.1".parse().unwrap())];
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = super::tls_provider();
         let server = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -1892,7 +1950,7 @@ mod tests {
             for cert in rustls::pki_types::CertificateDer::pem_file_iter(&ca).unwrap() {
                 roots.add(cert.unwrap()).unwrap();
             }
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = super::tls_provider();
             let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
             PROXY_TLS.with(|c| *c.borrow_mut() = Some(Arc::new(config)));
         }

@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod clipboard_read;
 pub mod debug_log;
 pub mod destinations;
+pub mod destinations_menu;
 pub mod drawing;
 pub mod enums;
 pub mod external_program;
@@ -21,6 +22,8 @@ pub mod settings;
 pub mod shell;
 pub mod sys;
 pub mod task_helpers;
+#[cfg(test)]
+mod test_support;
 pub mod text;
 pub mod watch_folder;
 

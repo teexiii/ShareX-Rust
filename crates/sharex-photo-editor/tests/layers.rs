@@ -1,6 +1,5 @@
-//! Shape and text layers and the document's paths against the C# core: `Part2.ShapeCases`, `TextLayoutCases`,
-//! `TextRenderCases` and `PathHistoryCases` in `scripts/photo-editor-parity/Part2.cs`, compared with
-//! `tests/golden/shapes.bin`, `text.txt`, `text.bin` and `paths.txt`.
+//! Shape and text layers and the document's paths against the C# core: shapes, text layout, text rendering and path
+//! history, compared with `tests/golden/shapes.bin`, `text.txt`, `text.bin` and `paths.txt`, which C# wrote.
 
 mod common;
 
@@ -12,16 +11,12 @@ use sharex_photo_editor::font::Font;
 use sharex_photo_editor::geometry::{Point, Size};
 use sharex_photo_editor::tiny_skia::Pixmap;
 use sharex_photo_editor::{
-    Color, FillType, Layer, LayerBlendMode, Matrix, NamedPath, PathAnchor, PhotoDocument, PointI, Rect, ShapeContent, StrokeCap, StrokeJoin, StrokePosition, SubPath, Surface,
+    Color, FillType, Layer, LayerBlendMode, Matrix, NamedPath, PathAnchor, PhotoDocument, PointI, ShapeContent, StrokeCap, StrokeJoin, StrokePosition, SubPath, Surface,
     TextAlignment, TextAntiAlias, TextContent, VectorPath, compositor,
 };
 
 fn pt(x: f32, y: f32) -> Point {
     Point::new(x, y)
-}
-
-fn f(v: f32) -> String {
-    v.to_string()
 }
 
 fn doc_sized(w: i32, h: i32, layers: Vec<Layer>) -> PhotoDocument {
@@ -292,10 +287,6 @@ pub fn text_layers() -> Vec<(&'static str, TextContent)> {
     ]
 }
 
-fn r(v: Rect) -> String {
-    format!("{},{},{},{}", f(v.left), f(v.top), f(v.right), f(v.bottom))
-}
-
 fn produce_text_layout() -> String {
     let mut s = String::new();
     for (name, t) in text_layers() {
@@ -406,7 +397,7 @@ fn text_renders_close_to_csharp() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A case of `Part16`'s (or on Linux `Part19`'s) glyph cases: the document size, background, text layer, C#'s
+/// A case of `glyphs_cases.txt` (or on Linux `glyphs_linux_cases.txt`): the document size, background, text layer, C#'s
 /// metrics and width, and on Linux the family and `head` revision of the face C# drew with.
 struct GlyphCase {
     name: String,
@@ -470,12 +461,13 @@ fn glyph_cases_from(file: &str) -> Vec<GlyphCase> {
         .collect()
 }
 
-/// Glyphs drawn as C# draws them through Skia's DirectWrite backend (#700), and measured alike: `Part16`'s cases, every
-/// anti-alias mode, the sizes where Skia or DirectWrite change how glyphs are drawn, colours over coloured layers,
-/// translucency, tracking, vertical text, transforms and faux styles. Where the system draws glyph masks (Windows), the
-/// pixels match C#'s exactly except where Skia fills outlines: faux bold glyphs, made from their outlines with Skia's
-/// own scan converter, and text drawn from paths (above 256 px or through perspective). Elsewhere the outline fill
-/// stands in and only the layout is compared. Cases whose family a machine lacks are skipped.
+/// Glyphs drawn as C# draws them through Skia's DirectWrite backend (#700), and measured alike: the cases of
+/// `glyphs_cases.txt`, every anti-alias mode, the sizes where Skia or DirectWrite change how glyphs are drawn, colours
+/// over coloured layers, translucency, tracking, vertical text, transforms and faux styles. Where the system draws
+/// glyph masks (Windows), the pixels match C#'s exactly except where Skia fills outlines: faux bold glyphs, made from
+/// their outlines with Skia's own scan converter, and text drawn from paths (above 256 px or through perspective).
+/// Elsewhere the outline fill stands in and only the layout is compared. Cases whose family a machine lacks are
+/// skipped.
 #[test]
 fn glyphs_render_as_csharp() {
     let goldens: HashMap<String, Golden> = read_pixels("glyphs.bin").into_iter().collect();
@@ -537,12 +529,12 @@ fn glyphs_render_as_csharp() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Glyphs drawn as C# draws them on Linux through Skia's FreeType backend (#943): `Part19`'s cases (built by
-/// `scripts/photo-editor-parity/linux`), each mode's hinting and advances, the 256 px path threshold, colours, tracking,
-/// vertical text, transforms that turn hinting off, faux styles and the families an Ubuntu desktop has. Compared on
-/// Linux only, for the cases whose face this machine matches to the same family, `head` revision and tables C#'s did; C#
-/// bundles FreeType 2.13.2 and the core uses the system's, so cases may differ by the amounts
-/// [`freetype_version_tolerance`] lists. Layout (metrics and width) must match to the bit.
+/// Glyphs drawn as C# draws them on Linux through Skia's FreeType backend (#943): the cases of
+/// `glyphs_linux_cases.txt`, each mode's hinting and advances, the 256 px path threshold, colours, tracking, vertical
+/// text, transforms that turn hinting off, faux styles and the families an Ubuntu desktop has. Compared on Linux only,
+/// for the cases whose face this machine matches to the same family, `head` revision and tables C#'s did; C# bundles
+/// FreeType 2.13.2 and the core uses the system's, so cases may differ by the amounts [`freetype_version_tolerance`]
+/// lists. Layout (metrics and width) must match to the bit.
 #[test]
 fn glyphs_render_as_csharp_on_linux() {
     let Some(version) = Font::glyph_engine_version() else {
@@ -664,11 +656,6 @@ fn freetype_version_tolerance(name: &str, version: (u32, u32, u32)) -> Option<(u
         }),
         _ => Some((u8::MAX, usize::MAX)),
     }
-}
-
-/// Whether this system draws glyph masks as C#'s Skia does (DirectWrite on Windows).
-fn glyph_masks_available() -> bool {
-    cfg!(windows)
 }
 
 /// The cases where DirectWrite's mask for a glyph differs from one C# run to the next, even with each case drawn in a

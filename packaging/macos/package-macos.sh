@@ -104,9 +104,37 @@ fi
 # the JPEG writer, written by sharex-tools' build script.
 [ -f "$build_out/Licenses/libjpeg-turbo_license.txt" ] || { echo "Missing $build_out/Licenses/libjpeg-turbo_license.txt (sharex-tools' build script writes it)" >&2; exit 1; }
 cp -a "$build_out/Licenses" "$app/Contents/Resources/Licenses"
-# Every crate's and other third-party notice, written by scripts/third-party-notices.py (#1354).
-[ -f "$repo/packaging/ThirdPartyNotices.txt" ] || { echo "Missing $repo/packaging/ThirdPartyNotices.txt (scripts/third-party-notices.py writes it)" >&2; exit 1; }
-install -m 644 "$repo/packaging/ThirdPartyNotices.txt" "$app/Contents/Resources/Licenses/ThirdPartyNotices.txt"
+# Every crate's and other third-party notice, written from Cargo.lock (#1354).
+python3 "$repo/scripts/third-party-notices.py" --output "$app/Contents/Resources/Licenses/ThirdPartyNotices.txt"
+chmod 644 "$app/Contents/Resources/Licenses/ThirdPartyNotices.txt"
+
+# ShareX looks beside its executable for FFmpeg. Pin the imageio-ffmpeg wheels
+# and extract only the standalone Mach-O, without installing Python packages.
+case "$arch" in
+  arm64)
+    ffmpeg_url="https://files.pythonhosted.org/packages/dc/4d/6dd3d55215c69761ffcdd5042ac761cc8b70f2777f363e0e7850336523d0/imageio_ffmpeg-0.8.2-py3-none-macosx_12_0_arm64.whl"
+    ffmpeg_sha=113f7c0b6ea4bbc67005ddb0d8b63ed27a35b01c13c79ea9c459442f627aa4f3
+    ffmpeg_binary=ffmpeg-macos-aarch64-v9.0
+    ;;
+  x64)
+    ffmpeg_url="https://files.pythonhosted.org/packages/9a/ba/3fec33193ac1ac28eb1a096d753955fa1db6cb09affc9eb935f3f6abbb2f/imageio_ffmpeg-0.8.2-py3-none-macosx_10_13_x86_64.whl"
+    ffmpeg_sha=f9cbd6416cf0238f0e94167d91b3326b22d4588eeae1fd788c2e7cac9fc0c7c5
+    ffmpeg_binary=ffmpeg-macos-x86_64-v9.0.2
+    ;;
+esac
+curl -fsS --retry 3 --max-time 180 "$ffmpeg_url" -o "$staging/ffmpeg.whl"
+(cd "$staging" && echo "$ffmpeg_sha  ffmpeg.whl" | shasum -a 256 -c -)
+ffmpeg="$app/Contents/MacOS/ffmpeg"
+unzip -p "$staging/ffmpeg.whl" "imageio_ffmpeg/binaries/$ffmpeg_binary" > "$ffmpeg"
+chmod 755 "$ffmpeg"
+if command -v lipo >/dev/null; then
+  lipo "$ffmpeg" -verify_arch "${arch/x64/x86_64}"
+fi
+{
+  echo "FFmpeg ($ffmpeg_binary), distributed under the GNU GPL."
+  echo "Source: https://ffmpeg.org/releases/  Binary: $ffmpeg_url"
+  cat "$repo/LICENSE.txt"
+} > "$app/Contents/Resources/Licenses/FFmpeg_license.txt"
 
 # Non-code data files belong in Contents/Resources, not Contents/MacOS, because `codesign --verify --strict` treats
 # every file in Contents/MacOS as code (#1503). `sharex-ocr` looks in `../Resources/Models` inside a `.app` bundle.
@@ -116,8 +144,8 @@ else
   mkdir -p "$app/Contents/Resources/Models"
   for model in PP-OCRv6_small_det PP-OCRv6_small_rec; do
     mkdir -p "$app/Contents/Resources/Models/$model"
-    cp -a "$repo/legacy/ShareX.OCR/Models/$model/inference.onnx" "$app/Contents/Resources/Models/$model/"
-    cp -a "$repo/legacy/ShareX.OCR/Models/$model/inference.yml" "$app/Contents/Resources/Models/$model/"
+    cp -a "$repo/crates/sharex-ocr/models/$model/inference.onnx" "$app/Contents/Resources/Models/$model/"
+    cp -a "$repo/crates/sharex-ocr/models/$model/inference.yml" "$app/Contents/Resources/Models/$model/"
   done
 fi
 

@@ -394,7 +394,79 @@ fn linux_special_folder(name: &str, dirs: &LinuxDirs) -> Option<PathBuf> {
     }
 }
 
+/// The name of the environment variable the launcher sets with the path of itself.
+///
+/// The launcher is the program the user starts, and it never changes: the versions of ShareX live in two slots
+/// next to it. Everything in ShareX that has to point at a stable path points at the launcher and not at the copy
+/// of the program in the slot.
+pub const LAUNCHER_PATH_ENV: &str = "SHAREX_LAUNCHER_PATH";
+
+/// The name of the launcher: `sharex-launcher`, with the suffix of the system on Windows.
+///
+/// The path the environment holds is only the launcher when the file has this name: anything else is another
+/// program, and the path of it is not a path that may be written into an entry of the system.
+const LAUNCHER_FILE_NAME: &str = if cfg!(windows) { "sharex-launcher.exe" } else { "sharex-launcher" };
+/// The name the Windows portable zip gives the launcher, which is the name people already start.
+const PORTABLE_LAUNCHER_FILE_NAME: &str = "sharex.exe";
+
+/// The path of the launcher, when the launcher says where it is and it is really there.
+///
+/// A path that is not a file of its own is not the launcher: the program that is running is then the one to point
+/// at. A link is not followed either, so that a path that leads somewhere else cannot be written into an entry of
+/// the system. The path comes from the environment of the process and from nowhere else.
+///
+/// On Windows a program that runs from a slot of a portable zip without the launcher (Windows starts it again after
+/// a restart) finds the launcher from its own place.
+pub fn launcher_path() -> Option<PathBuf> {
+    let Some(path) = std::env::var_os(LAUNCHER_PATH_ENV).filter(|value| !value.is_empty()) else {
+        return if cfg!(windows) { portable_launcher_of(&std::env::current_exe().ok()?) } else { None };
+    };
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    // The link is not followed: the file has to be there itself.
+    if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    let name = path.file_name().and_then(|name| name.to_str())?;
+    let matches = if cfg!(windows) {
+        name.eq_ignore_ascii_case(LAUNCHER_FILE_NAME) || name.eq_ignore_ascii_case(PORTABLE_LAUNCHER_FILE_NAME)
+    } else {
+        name == LAUNCHER_FILE_NAME
+    };
+    if !matches {
+        return None;
+    }
+    Some(path)
+}
+
+/// The launcher of a portable zip, for a program that runs as `<folder>/slot_a/app/<program>` (or `slot_b`) with
+/// the launcher and the state of the slots in `<folder>`.
+fn portable_launcher_of(exe: &Path) -> Option<PathBuf> {
+    let named = |folder: &Path, name: &str| {
+        folder.file_name().and_then(|own| own.to_str()).is_some_and(|own| own.eq_ignore_ascii_case(name))
+    };
+    let app = exe.parent().filter(|app| named(app, "app"))?;
+    let slot = app.parent().filter(|slot| named(slot, "slot_a") || named(slot, "slot_b"))?;
+    let root = slot.parent()?;
+    let launcher = root.join(PORTABLE_LAUNCHER_FILE_NAME);
+    // As in `launcher_path`, a link is not followed.
+    let is_file = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    (is_file(&launcher) && is_file(&root.join("slots.json"))).then_some(launcher)
+}
+
+/// The path of the program to point at: the launcher when there is one, else the program that is running.
+///
+/// Without the launcher this is the running program, so everything behaves as it did before the slots existed.
+pub fn effective_executable_path() -> Option<PathBuf> {
+    launcher_path().or_else(|| std::env::current_exe().ok())
+}
+
 /// The executable's folder (`AppDomain.BaseDirectory`).
+///
+/// This is the folder of the program that is running and not the folder of the launcher: the libraries and the
+/// programs that belong to this copy are next to it.
 pub fn application_folder() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -404,13 +476,23 @@ pub fn application_folder() -> PathBuf {
 
 /// The executable's folder as far as portable mode and `PersonalPath.cfg` are concerned: on macOS the folder that
 /// holds `ShareX.app`, not the bundle's `Contents/MacOS` (see `sys::portable_base_folder`).
+///
+/// With slots this is the folder of the launcher and not the folder of the slot: the personal folder of the portable
+/// mode is anchored to it and does not move with every update.
 fn portable_base_folder() -> PathBuf {
-    crate::sys::portable_base_folder(&application_folder())
+    let folder = effective_executable_path()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    crate::sys::portable_base_folder(&folder)
 }
 
 /// `FileHelpers.GetAbsolutePath`: expands variables and resolves relative paths against the executable's folder.
+///
+/// With slots the folder is the launcher's: a relative path of the settings (a screenshots folder beside a portable
+/// ShareX) stays where it is when an update changes the slot.
 pub fn absolute_path(path: &str) -> PathBuf {
-    absolute_path_from(&application_folder(), path)
+    let base = launcher_path().and_then(|launcher| launcher.parent().map(Path::to_path_buf));
+    absolute_path_from(&base.unwrap_or_else(application_folder), path)
 }
 
 /// `absolute_path` with relative paths resolved against `base`. Like `Path.GetFullPath`, `.` and `..` are
@@ -503,7 +585,7 @@ fn personal_path_config_file_in(
 /// `PersonalPathManager.ReadConfig`: the file's text, trimmed, or empty when there is no file.
 pub fn read_personal_path_config(file: &Path) -> String {
     std::fs::read_to_string(file)
-        .map(|s| s.trim_start_matches('\u{feff}').trim().to_string())
+        .map(|s| crate::settings::strip_bom(&s).trim().to_string())
         .unwrap_or_default()
 }
 
@@ -1025,6 +1107,113 @@ impl AppPaths {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir;
+
+    /// The environment of the process is changed by one test only, and the tests of the crate run in threads.
+    /// The lock keeps the other tests from reading the environment at the same time.
+    static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_launcher_is_the_path_to_point_at_when_it_says_where_it_is() {
+        let _guard = ENVIRONMENT.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = temp_dir("launcher");
+        let launcher = dir.join(LAUNCHER_FILE_NAME);
+        std::fs::write(&launcher, b"the launcher").expect("the launcher is written");
+
+        // Without the launcher the running program is the path to point at.
+        unsafe {
+            std::env::remove_var(LAUNCHER_PATH_ENV);
+        }
+        assert_eq!(launcher_path(), None);
+        assert_eq!(effective_executable_path(), std::env::current_exe().ok());
+
+        // With the launcher the launcher is the path to point at, and the portable folder is anchored to it.
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, &launcher);
+        }
+        assert_eq!(launcher_path(), Some(launcher.clone()));
+        assert_eq!(effective_executable_path(), Some(launcher));
+        assert_eq!(portable_base_folder(), dir);
+        // The folder of the program that is running is still the folder of the program: the libraries of this copy
+        // are next to it and not next to the launcher.
+        assert_ne!(application_folder(), dir);
+        // A relative path of the settings stays beside the launcher, not in the folder of a slot.
+        assert_eq!(absolute_path("Screenshots"), dir.join("Screenshots"));
+
+        // A path that is not there is not the launcher.
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, dir.join("nothing"));
+        }
+        assert_eq!(launcher_path(), None);
+        assert_eq!(effective_executable_path(), std::env::current_exe().ok());
+
+        unsafe {
+            std::env::remove_var(LAUNCHER_PATH_ENV);
+        }
+    }
+
+    #[test]
+    fn a_program_in_a_slot_of_a_portable_zip_finds_its_launcher() {
+        let dir = temp_dir("portable-launcher");
+        let app = dir.join("slot_b").join("app");
+        std::fs::create_dir_all(&app).expect("the slot is made");
+        let exe = app.join(PORTABLE_LAUNCHER_FILE_NAME);
+        let launcher = dir.join(PORTABLE_LAUNCHER_FILE_NAME);
+        std::fs::write(&launcher, b"the launcher").expect("the launcher is written");
+
+        // Without the state of the slots this is not a folder the launcher made.
+        assert_eq!(portable_launcher_of(&exe), None);
+        std::fs::write(dir.join("slots.json"), b"{}").expect("the state is written");
+        assert_eq!(portable_launcher_of(&exe), Some(launcher));
+        // A program that is not in a slot has no launcher.
+        assert_eq!(portable_launcher_of(&dir.join("app").join(PORTABLE_LAUNCHER_FILE_NAME)), None);
+        assert_eq!(portable_launcher_of(&dir.join(PORTABLE_LAUNCHER_FILE_NAME)), None);
+    }
+
+    /// Only the launcher itself is the launcher: another program with the name of nothing, and a link that
+    /// leads to the launcher, are not it.
+    #[test]
+    fn only_the_launcher_itself_is_the_launcher() {
+        let _guard = ENVIRONMENT.lock().unwrap_or_else(|error| error.into_inner());
+        let dir = temp_dir("launcher-itself");
+        let launcher = dir.join(LAUNCHER_FILE_NAME);
+        std::fs::write(&launcher, b"the launcher").expect("the launcher is written");
+
+        // The launcher itself is the launcher.
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, &launcher);
+        }
+        assert_eq!(launcher_path(), Some(launcher.clone()));
+
+        // A relative path is not accepted: the launcher path must be absolute.
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, LAUNCHER_FILE_NAME);
+        }
+        assert_eq!(launcher_path(), None);
+
+        // A file with another name is another program, and not the launcher.
+        let other = dir.join("sharex");
+        std::fs::write(&other, b"another program").expect("the program is written");
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, &other);
+        }
+        assert_eq!(launcher_path(), None);
+
+        // A link with the name of the launcher is not the launcher: the link is not followed.
+        #[cfg(unix)]
+        {
+            let linked = temp_dir("launcher-link").join(LAUNCHER_FILE_NAME);
+            std::os::unix::fs::symlink(&launcher, &linked).expect("the link is made");
+            unsafe {
+                std::env::set_var(LAUNCHER_PATH_ENV, &linked);
+            }
+            assert_eq!(launcher_path(), None);
+        }
+
+        unsafe {
+            std::env::remove_var(LAUNCHER_PATH_ENV);
+        }
+    }
 
     #[test]
     fn the_known_hosts_file_is_in_the_personal_folder_and_none_in_the_sandbox() {
@@ -1527,16 +1716,6 @@ mod tests {
         assert_real_expansion("%MyPictures%", dirs::picture_dir());
         assert_real_expansion("%UserProfile%", dirs::home_dir());
         assert_real_expansion("%ApplicationData%", dirs::config_dir());
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "sharex-personal-path-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]

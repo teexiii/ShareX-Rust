@@ -19,19 +19,19 @@ chrono.workspace = true
 serde_json.workspace = true
 # The Metadata viewer: zlib-compressed PNG chunks (zTXt, iTXt, iCCP) and XMP packets.
 flate2 = "1"
-roxmltree = "0.20"
+roxmltree = "0.21"
 # The Image watermark: drawing, rotation and text (the editor's text engine, with font fallback).
 tiny-skia.workspace = true
 sharex-imaging.workspace = true
 # The QR code tool: ZXing's encoder and multi-format reader (`BarcodeWriter`, `BarcodeReader.DecodeMultiple`).
 rxing.workspace = true
 # Analyze image: the image in the providers' JSON requests (the same crate and version `sharex-uploaders` uses).
-base64 = "0.22"
+base64 = "0.23"
 # Directory indexer: names sorted as .NET's culture comparison does (the ICU root collation), accents and non-Latin scripts included.
 icu_collator = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Inspect window on macOS: the on-screen windows, front to back, in the app's desktop pixels (xcap's
@@ -40,10 +40,9 @@ sharex-capture.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Inspect window on X11: the EWMH client list, window properties (`WM_CLASS`, `_NET_WM_PID`, `_NET_WM_ICON`, the
-# window type and state atoms) and geometry, in pure Rust (the version `sharex-capture` and `sharex-ui` already build).
+# window type and state atoms) and geometry, in pure Rust (the version `sharex-capture` already builds).
 # The Mouse highlighter on X11 (TL-05): XInput 2 raw events for the pointer and its buttons, and click-through ARGB
-# overlay windows (Shape's input region). GPUI's X11 backend already builds `xinput`, and `sharex-record`'s `xfixes`
-# brings `shape`, so nothing new is compiled.
+# overlay windows (Shape's input region). `sharex-record`'s `xfixes` brings `shape`.
 x11rb = { version = "0.13", default-features = false, features = ["xinput", "shape"] }
 
 [target.'cfg(unix)'.dependencies]

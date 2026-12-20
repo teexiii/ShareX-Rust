@@ -2,7 +2,7 @@
 <h3 align="center">Screen capture, file sharing and productivity tool</h3>
 <br>
 <div align="center">
-  <a href="https://github.com/ShareX/ShareX-Rust/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShareX/ShareX-Rust/rust.yml?branch=rust&label=Build&cacheSeconds=3600" alt="GitHub Workflow Status"/></a>
+  <a href="https://github.com/ShareX/ShareX-Canary/actions/workflows/rust.yml"><img src="https://img.shields.io/github/actions/workflow/status/ShareX/ShareX-Canary/rust.yml?branch=rust&label=Build&cacheSeconds=3600" alt="GitHub Workflow Status"/></a>
   <a href="./LICENSE.txt"><img src="https://img.shields.io/github/license/ShareX/ShareX?label=License&color=brightgreen&cacheSeconds=3600" alt="License"/></a>
   <a href="https://github.com/ShareX/ShareX/releases/latest"><img src="https://img.shields.io/github/v/release/ShareX/ShareX?label=Release&color=brightgreen&cacheSeconds=3600" alt="Release"/></a>
   <a href="https://getsharex.com/downloads"><img src="https://img.shields.io/github/downloads/ShareX/ShareX/total?label=Downloads&cacheSeconds=3600" alt="Downloads"/></a>
@@ -15,7 +15,9 @@
 
 # ShareX - Free Screen Capture, Screenshot, File Sharing and Productivity Tool
 
-ShareX is a free and open source screenshot tool, screen recorder, file sharing tool and productivity application for Windows. It is designed for users who need fast screen capture, powerful screenshot editing, automated sharing, custom upload destinations and practical utilities in one lightweight desktop app.
+> See [CANARY_DIFFERENCES.md](CANARY_DIFFERENCES.md) for the bleeding-edge features ShareX Canary is testing compared to `ShareX-GPUI`.
+
+ShareX is a free and open source screenshot tool, screen recorder, file sharing tool and productivity application for Windows, macOS and Linux. It is designed for users who need fast screen capture, powerful screenshot editing, automated sharing, custom upload destinations and practical utilities in one lightweight desktop app.
 
 With ShareX, you can capture any area of your screen, record video or GIFs, annotate screenshots, upload files, copy shareable links, extract text with OCR, scan QR codes, pick colors and run custom workflows from hotkeys. ShareX is built for speed and control: capture a screenshot, edit it, save it, copy it, upload it or pass it through your own task chain with minimal manual work.
 
@@ -40,7 +42,7 @@ ShareX supports many ways to capture your screen:
 * GIF screen recording
 * Auto capture
 
-After capturing a screenshot or recording, ShareX can automatically copy the result to the clipboard, save it to a file, open it in the image editor or photo editor, upload it, print it, show it in Windows Explorer, run an action, scan a QR code or recognize text with OCR. These after-capture tasks make ShareX a flexible screenshot workflow tool instead of only a basic snipping utility.
+After capturing a screenshot or recording, ShareX can automatically copy the result to the clipboard, save it to a file, open it in the image editor or photo editor, upload it, print it, show it in the file manager, run an action, scan a QR code or recognize text with OCR. These after-capture tasks make ShareX a flexible screenshot workflow tool instead of only a basic snipping utility.
 
 ## Region Capture and Annotation
 

@@ -210,14 +210,7 @@ impl RecordingOptions {
 
     /// Validates all fields against the same invariants as `ShareX.ScreenRecordingLib.RecordingOptions.Validate`.
     pub fn validate(&self) -> Result<()> {
-        if self.output_path.as_os_str().is_empty()
-            || self
-                .output_path
-                .to_str()
-                .is_some_and(|s| s.trim().is_empty())
-        {
-            bail!("Output path cannot be empty.");
-        }
+        self.validate_output_path()?;
         if !self.is_gif() && !self.is_mp4() {
             bail!("Native recording writes H.264/AAC MP4 or adaptive GIF files.");
         }
@@ -233,9 +226,7 @@ impl RecordingOptions {
                 }
             }
         }
-        if !(1..=240).contains(&self.frames_per_second) {
-            bail!("FramesPerSecond must be between 1 and 240.");
-        }
+        self.validate_fps()?;
         if self.is_gif() && self.frames_per_second > 100 {
             bail!("GIF frames have a minimum duration of 10 ms (max 100 FPS).");
         }
@@ -268,6 +259,27 @@ impl RecordingOptions {
         Ok(())
     }
 
+    /// The output path is set: not empty or only spaces.
+    pub(crate) fn validate_output_path(&self) -> Result<()> {
+        if self.output_path.as_os_str().is_empty()
+            || self
+                .output_path
+                .to_str()
+                .is_some_and(|s| s.trim().is_empty())
+        {
+            bail!("Output path cannot be empty.");
+        }
+        Ok(())
+    }
+
+    /// The frame rate is from 1 to 240.
+    pub(crate) fn validate_fps(&self) -> Result<()> {
+        if !(1..=240).contains(&self.frames_per_second) {
+            bail!("FramesPerSecond must be between 1 and 240.");
+        }
+        Ok(())
+    }
+
     /// Validates a moved region passed to [`RecorderBackend::resume`].
     pub fn validate_resume_region(&self, region: PixelRect) -> Result<()> {
         let RecordingTarget::Region(original) = self.target else {
@@ -281,6 +293,21 @@ impl RecordingOptions {
         }
         Ok(())
     }
+}
+
+/// `v` rounded down to an even number, at least 2: 4:2:0 video encoders need even frame sizes.
+pub(crate) const fn even_size(v: u32) -> u32 {
+    if v < 2 { 2 } else { v & !1 }
+}
+
+/// The folder `path` goes in, when it names one (a bare file name has none).
+pub(crate) fn parent_dir(path: &Path) -> Option<&Path> {
+    path.parent().filter(|parent| !parent.as_os_str().is_empty())
+}
+
+/// Creates the folder `path` goes in, when it names one.
+pub(crate) fn create_parent_dir(path: &Path) -> std::io::Result<()> {
+    parent_dir(path).map_or(Ok(()), std::fs::create_dir_all)
 }
 
 fn has_extension(path: &Path, expected: &str) -> bool {
@@ -379,6 +406,26 @@ impl AbortHandle {
     pub fn abort(&self) {
         (self.0)();
     }
+}
+
+/// Raises a recorder's abort flag, then its stop flag, as `request_abort` does: a loop that sees the stop also sees
+/// the abort.
+pub(crate) fn raise_abort(abort: &AtomicBool, stop: &AtomicBool) {
+    abort.store(true, Ordering::Release);
+    stop.store(true, Ordering::Release);
+}
+
+/// An [`AbortHandle`] that raises `abort` and `stop` as [`raise_abort`] does, then runs `then` (waking the backend).
+pub(crate) fn flag_abort_handle(
+    abort: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
+    then: impl Fn() + Send + Sync + 'static,
+) -> AbortHandle {
+    let (abort, stop) = (Arc::clone(abort), Arc::clone(stop));
+    AbortHandle::new(move || {
+        raise_abort(&abort, &stop);
+        then();
+    })
 }
 
 impl std::fmt::Debug for AbortHandle {
@@ -613,16 +660,11 @@ impl RecorderBackend for FakeRecorder {
     }
 
     fn request_abort(&self) {
-        self.abort_requested.store(true, Ordering::Release);
-        self.stop_requested.store(true, Ordering::Release);
+        crate::raise_abort(&self.abort_requested, &self.stop_requested);
     }
 
     fn abort_handle(&self) -> Option<AbortHandle> {
-        let (abort, stop) = (Arc::clone(&self.abort_requested), Arc::clone(&self.stop_requested));
-        Some(AbortHandle::new(move || {
-            abort.store(true, Ordering::Release);
-            stop.store(true, Ordering::Release);
-        }))
+        Some(flag_abort_handle(&self.abort_requested, &self.stop_requested, || {}))
     }
 
     fn wait(&mut self) -> Result<RecordingResult> {
@@ -654,11 +696,7 @@ impl RecorderBackend for FakeRecorder {
         }
 
         if self.write_output_file {
-            if let Some(parent) = self.options.output_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                std::fs::create_dir_all(parent)?;
-            }
+            crate::create_parent_dir(&self.options.output_path)?;
             std::fs::write(&self.options.output_path, b"SHAREX_FAKE_RECORDING")?;
         }
 
@@ -788,7 +826,7 @@ mod tests {
         bad.system_audio_gain = f32::NAN;
         assert!(bad.validate().is_err());
 
-        let mut bad = base.clone();
+        let mut bad = base;
         bad.microphone_gain = 4.1;
         assert!(bad.validate().is_err());
     }

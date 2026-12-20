@@ -721,6 +721,11 @@ impl ToolOption {
         self
     }
 
+    /// A check box labelled with the catalog text of `key`.
+    pub fn check(id: &'static str, key: sharex_l10n::Key, value: bool) -> ToolOption {
+        ToolOption::Check { id, text: sharex_l10n::tr(key).into(), value, tooltip: None }
+    }
+
     pub fn button(id: &'static str, text: impl Into<String>) -> ToolOption {
         ToolOption::Button { id, text: text.into(), tooltip: None }
     }
@@ -799,8 +804,17 @@ pub trait Tool: Any {
     fn timer_tick(&mut self, _host: &mut dyn EditorHost) {}
     /// The result of a [`BusyJob`] this tool started.
     fn busy_finished(&mut self, _host: &mut dyn EditorHost, _result: BusyResult) {}
-    fn as_any(&self) -> &dyn Any;
-    fn as_any_mut(&mut self) -> &mut dyn Any;
+}
+
+impl dyn Tool {
+    /// The tool as `Any`, to downcast it to its concrete type.
+    pub fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    pub fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// `ToolBase.KeyDown`: Enter commits and Escape cancels a pending operation.
@@ -898,11 +912,8 @@ pub fn drag_rect(start: Point, end: Point, square: bool, from_center: bool) -> R
         return Rect::new(start.x - dx.abs(), start.y - dy.abs(), start.x + dx.abs(), start.y + dy.abs());
     }
     let (x2, y2) = (start.x + dx, start.y + dy);
-    Rect::new(min_nan(start.x, x2), min_nan(start.y, y2), crate::imaging::color_math::max_nan(start.x, x2), crate::imaging::color_math::max_nan(start.y, y2))
-}
-
-fn min_nan(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) }
+    use crate::imaging::color_math::{max_nan, min_nan};
+    Rect::new(min_nan(start.x, x2), min_nan(start.y, y2), max_nan(start.x, x2), max_nan(start.y, y2))
 }
 
 /// A float in a .NET custom format of `decimals` places (`{0:0}`, `{0:0.0}`): .NET first rounds a float to 7

@@ -44,6 +44,8 @@ pub struct ApplicationConfig {
 
     // Main window
     pub task_view_mode: TaskViewMode,
+    /// Whether the bar with the search, filters and view buttons shows above the tasks (not in ShareX, D282).
+    pub show_task_bar: bool,
     pub show_columns: bool,
     pub task_list_view_column_widths: Vec<i32>,
     pub image_preview: ImagePreviewVisibility,
@@ -166,6 +168,7 @@ impl Default for ApplicationConfig {
             save_image_sub_folder_pattern: "%y-%mo".into(),
             save_image_sub_folder_pattern_window: String::new(),
             task_view_mode: TaskViewMode::ThumbnailView,
+            show_task_bar: true,
             show_columns: true,
             task_list_view_column_widths: Vec::new(),
             image_preview: ImagePreviewVisibility::Automatic,
@@ -392,6 +395,31 @@ impl ApplicationConfig {
         // `Convert.ToBoolean` on the stored value: `true`, a non-zero number or the text "true" (any case) is on;
         // missing, null, `false`, 0 and any other text are off.
         match self.other_value("DisableUpdateCheck") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
+            Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+            _ => false,
+        }
+    }
+
+    /// Whether ShareX may put a new version in place by itself.
+    ///
+    /// The `DisableSelfUpdate` key of `ApplicationConfig.json` switches the download and the staging of a release
+    /// off: the check may still say that a newer version is there, and the release page is still offered, but
+    /// nothing is downloaded and nothing is written. The `DisableUpdateCheck` key switches the check off as well,
+    /// and a check that never runs never stages anything, so it counts as the self-update being off too.
+    ///
+    /// The key is kept in the `other` map, the same way `DisableUpdateCheck` is, so that a file with it loads and
+    /// saves unchanged.
+    pub fn disable_self_update(&self) -> bool {
+        self.disable_self_update_key() || self.disable_update_check()
+    }
+
+    /// The `DisableSelfUpdate` key of `ApplicationConfig.json` alone, without the registry policy.
+    pub fn disable_self_update_key(&self) -> bool {
+        // The same reading as `DisableUpdateCheck`: `true`, a non-zero number and the text "true" are on;
+        // missing, null, `false`, 0 and any other text are off.
+        match self.other_value("DisableSelfUpdate") {
             Some(Value::Bool(b)) => *b,
             Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
             Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),

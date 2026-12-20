@@ -1,36 +1,25 @@
-//! The Image menu's transforms against the C# core: `Part4.Cases` in `scripts/photo-editor-parity/Part4.cs`,
-//! compared with `tests/golden/transforms.bin` (pixels, masks) and `transforms.txt` (geometry and items).
+//! The Image menu's transforms against the C# core: every case compared with `tests/golden/transforms.bin` (pixels,
+//! masks) and `transforms.txt` (geometry and items), which C# wrote.
 
 mod common;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+use common::project_doc::{dump_path, sample_path};
 use common::*;
 use sharex_photo_editor::geometry::Size;
 use sharex_photo_editor::items::{AlphaChannel, ColorSamplerPoint, CountItem, Guide, NoteItem, SliceItem};
 use sharex_photo_editor::tiny_skia::Pixmap;
 use sharex_photo_editor::transforms::{self, CanvasAnchor};
 use sharex_photo_editor::{
-    Color, FillType, FrameContent, Layer, LayerContent, Mask, Matrix, NamedPath, PathAnchor, PhotoDocument, Point, PointI, Rect, RectI,
-    ResampleMethod, ShapeContent, SmartObjectContent, SubPath, TextContent, VectorPath, compositor,
+    Color, FrameContent, Layer, LayerContent, Mask, Matrix, NamedPath, PhotoDocument, Point, PointI, Rect, RectI,
+    ResampleMethod, ShapeContent, SmartObjectContent, TextContent, compositor,
 };
 
 const W: i32 = 20;
 const H: i32 = 14;
 const BACKGROUND: Color = Color::rgba(30, 60, 90, 255);
-
-fn f(v: f32) -> String {
-    v.to_string()
-}
-
-fn p(v: Point) -> String {
-    format!("{},{}", f(v.x), f(v.y))
-}
-
-fn r(v: Rect) -> String {
-    format!("{},{},{},{}", f(v.left), f(v.top), f(v.right), f(v.bottom))
-}
 
 fn ri(v: RectI) -> String {
     format!("{},{},{},{}", v.left, v.top, v.right, v.bottom)
@@ -40,36 +29,7 @@ fn m(v: &Matrix) -> String {
     v.values.iter().map(|&x| f(x)).collect::<Vec<_>>().join(",")
 }
 
-fn b(v: bool) -> &'static str {
-    if v { "1" } else { "0" }
-}
-
-fn dump_path(path: &VectorPath) -> String {
-    let mut s = format!("fill={} subs={}\n", path.fill_type.id(), path.sub_paths.len());
-    for sub in &path.sub_paths {
-        s += &format!("  closed={}", b(sub.closed));
-        for a in &sub.anchors {
-            s += &format!(" [{} {} {} {}]", p(a.point), p(a.r#in), p(a.out), b(a.smooth));
-        }
-        s += "\n";
-    }
-    s
-}
-
-/// `Part2.SamplePath`.
-fn sample_path() -> VectorPath {
-    let pt = Point::new;
-    let a = SubPath::new(vec![
-            PathAnchor::corner(pt(2.0, 3.0)),
-            PathAnchor::new(pt(20.0, 4.0), pt(16.0, 1.0), pt(24.0, 8.0), true),
-            PathAnchor::corner(pt(18.0, 22.0)),
-            PathAnchor::new(pt(5.0, 19.0), pt(9.0, 23.0), pt(5.0, 19.0), false),
-        ], true);
-    let b = SubPath::new(vec![PathAnchor::corner(pt(26.0, 26.0)), PathAnchor::new(pt(30.0, 12.0), pt(31.0, 20.0), pt(29.0, 6.0), true)], false);
-    VectorPath { sub_paths: vec![a, b], fill_type: FillType::Winding }
-}
-
-/// `Part4.Build`.
+/// The test document every case starts from.
 fn build() -> PhotoDocument {
     let mut doc = PhotoDocument::with_options(W, H, 72.0, false, None);
     doc.title = "Test".into();
@@ -126,7 +86,7 @@ fn add_pixmap(images: &mut Images, name: String, pixmap: &Pixmap) {
     images.insert(name, (pixmap.width() as i32, pixmap.height() as i32, pixmap.data().to_vec()));
 }
 
-/// `Part4.Write`.
+/// Adds a case's images and text, as C# wrote them.
 fn write(images: &mut Images, s: &mut String, name: &str, doc: &PhotoDocument) {
     writeln!(s, "## {name}\ndoc {}x{} res={}", doc.width(), doc.height(), f(doc.resolution)).unwrap();
     for layer in doc.root().descendants() {
@@ -193,7 +153,7 @@ fn case(images: &mut Images, s: &mut String, name: &str, transform: impl FnOnce(
     write(images, s, name, &doc);
 }
 
-/// `Part4.LargeCase`: a 64 x 44 document with a background and one smaller pixel layer.
+/// A large case: a 64 x 44 document with a background and one smaller pixel layer.
 fn large_case(images: &mut Images, s: &mut String, name: &str, transform: impl FnOnce(&mut PhotoDocument)) {
     let mut doc = PhotoDocument::with_options(64, 44, 72.0, false, None);
     doc.title = "Test".into();

@@ -1,6 +1,7 @@
 //! Actions (`ShareX.HelpersLib.ExternalProgram`, `CodeMenuEntryActions`): an external program run on a task's file,
 //! with `$input` and `$output` in its arguments, which may leave a new file for the task to carry on with.
 
+use crate::files::file_stem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -30,8 +31,8 @@ pub struct ExternalProgram {
 }
 
 /// A string, with null or a value of another type read as empty (Json.NET would fail the whole file; the action is
-/// kept instead).
-fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+/// kept instead). Watch folders read their strings the same way.
+pub(crate) fn null_as_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(d)? {
         Value::String(s) => s,
         _ => String::new(),
@@ -98,7 +99,7 @@ impl ExternalProgram {
             return input.to_string();
         }
         let p = Path::new(input);
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let stem = file_stem(p);
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut out = dir.join(stem).to_string_lossy().into_owned();
         if !self.output_extension.starts_with('.') {
@@ -348,8 +349,7 @@ mod tests {
 
     #[test]
     fn actions_that_do_not_run_leave_the_file_as_it_was() {
-        let dir = std::env::temp_dir().join(format!("sharex-actions-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::test_support::temp_dir("actions");
         let file = dir.join("a.png");
         std::fs::write(&file, b"x").unwrap();
         let missing = ExternalProgram::new("Missing", "Z:\\no\\such.exe");

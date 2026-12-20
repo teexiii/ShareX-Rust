@@ -2,8 +2,8 @@
 
 use crate::sys;
 use base64::Engine as _;
-use sha1::Sha1;
-use sha2::{Digest as _, Sha256, Sha512};
+use sha1::{Digest as _, Sha1};
+use sha2::{Sha256, Sha512};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn hex_lower(bytes: &[u8]) -> String {
@@ -28,70 +28,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// RFC 1321 MD5 digest (used by MediaFire request signatures and SendSpace login).
 pub fn md5(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    let (blocks, _) = padded.as_chunks::<64>();
-    for block in blocks {
-        let mut m = [0u32; 16];
-        let (words, _) = block.as_chunks::<4>();
-        for (dst, src) in m.iter_mut().zip(words.iter()) {
-            *dst = u32::from_le_bytes(*src);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(f.rotate_left(S[i]));
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
+    md5::Md5::digest(data).into()
 }
 
 pub fn md5_hex(data: &[u8]) -> String {
@@ -164,62 +101,119 @@ pub fn random_alphanumeric(len: usize) -> String {
     out
 }
 
-/// RFC 2104 HMAC-SHA1 using `sha1::Sha1` (used by OAuth 1.0a `HMAC-SHA1`).
-pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha1::digest(key);
-        key_block[..20].copy_from_slice(&hashed);
+/// RFC 2104 HMAC over a hash function with `BLOCK`-byte blocks and `OUT`-byte digests.
+fn hmac<const BLOCK: usize, const OUT: usize>(
+    key: &[u8],
+    data: &[u8],
+    hash: impl Fn(&[&[u8]]) -> [u8; OUT],
+) -> [u8; OUT] {
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = hash(&[key]);
+        key_block[..OUT].copy_from_slice(&hashed);
     } else {
         key_block[..key.len()].copy_from_slice(key);
     }
 
-    let mut o_pad = [0x5cu8; BLOCK_SIZE];
-    let mut i_pad = [0x36u8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
+    let mut o_pad = [0x5cu8; BLOCK];
+    let mut i_pad = [0x36u8; BLOCK];
+    for i in 0..BLOCK {
         o_pad[i] ^= key_block[i];
         i_pad[i] ^= key_block[i];
     }
 
-    let mut inner = Sha1::new();
-    inner.update(i_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
+    let inner_hash = hash(&[&i_pad, data]);
+    hash(&[&o_pad, &inner_hash])
+}
 
-    let mut outer = Sha1::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+/// RFC 1320 MD4 digest (used by NTLMv2 `NTOWFv2` password hashing on Unix).
+pub fn md4(data: &[u8]) -> [u8; 16] {
+    let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
+        let mut x = [0u32; 16];
+        let (words, _) = block.as_chunks::<4>();
+        for (i, &word) in words.iter().enumerate() {
+            x[i] = u32::from_le_bytes(word);
+        }
+        let [mut a, mut b, mut c, mut d] = state;
+
+        // Round 1
+        for i in 0..4 {
+            let k = i * 4;
+            a = a.wrapping_add((b & c) | (!b & d)).wrapping_add(x[k]).rotate_left(3);
+            d = d.wrapping_add((a & b) | (!a & c)).wrapping_add(x[k + 1]).rotate_left(7);
+            c = c.wrapping_add((d & a) | (!d & b)).wrapping_add(x[k + 2]).rotate_left(11);
+            b = b.wrapping_add((c & d) | (!c & a)).wrapping_add(x[k + 3]).rotate_left(19);
+        }
+        // Round 2
+        for i in 0..4 {
+            a = a.wrapping_add((b & c) | (b & d) | (c & d)).wrapping_add(x[i]).wrapping_add(0x5a82_7999).rotate_left(3);
+            d = d.wrapping_add((a & b) | (a & c) | (b & c)).wrapping_add(x[i + 4]).wrapping_add(0x5a82_7999).rotate_left(5);
+            c = c.wrapping_add((d & a) | (d & b) | (a & b)).wrapping_add(x[i + 8]).wrapping_add(0x5a82_7999).rotate_left(9);
+            b = b.wrapping_add((c & d) | (c & a) | (d & a)).wrapping_add(x[i + 12]).wrapping_add(0x5a82_7999).rotate_left(13);
+        }
+        // Round 3
+        for &i in &[0usize, 2, 1, 3] {
+            a = a.wrapping_add(b ^ c ^ d).wrapping_add(x[i]).wrapping_add(0x6ed9_eba1).rotate_left(3);
+            d = d.wrapping_add(a ^ b ^ c).wrapping_add(x[i + 8]).wrapping_add(0x6ed9_eba1).rotate_left(9);
+            c = c.wrapping_add(d ^ a ^ b).wrapping_add(x[i + 4]).wrapping_add(0x6ed9_eba1).rotate_left(11);
+            b = b.wrapping_add(c ^ d ^ a).wrapping_add(x[i + 12]).wrapping_add(0x6ed9_eba1).rotate_left(15);
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut out = [0u8; 16];
+    for (i, w) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// RFC 2104 HMAC-MD5 using `md5::Md5` (used by NTLMv2 authentication on Unix).
+pub fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
+    hmac::<64, 16>(key, data, |chunks| {
+        let mut h = md5::Md5::new();
+        for chunk in chunks {
+            h.update(chunk);
+        }
+        h.finalize().into()
+    })
+}
+
+/// RFC 2104 HMAC-SHA1 using `sha1::Sha1` (used by OAuth 1.0a `HMAC-SHA1`).
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    hmac::<64, 20>(key, data, |chunks| {
+        let mut h = Sha1::new();
+        for chunk in chunks {
+            h.update(chunk);
+        }
+        h.finalize().into()
+    })
 }
 
 /// RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha256::digest(key);
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut o_pad = [0x5cu8; BLOCK_SIZE];
-    let mut i_pad = [0x36u8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        o_pad[i] ^= key_block[i];
-        i_pad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(i_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    hmac::<64, 32>(key, data, |chunks| {
+        let mut h = Sha256::new();
+        for chunk in chunks {
+            h.update(chunk);
+        }
+        h.finalize().into()
+    })
 }
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -278,8 +272,8 @@ pub fn base58_decode(data: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Derives `dk_len` bytes with PBKDF2-HMAC-SHA256 (RFC 2898 / PKCS#5 v2.0).
-pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+/// Derives `dk_len` bytes with PBKDF2 (RFC 2898 / PKCS#5 v2.0) over the HMAC `prf`, whose output is `N` bytes.
+fn pbkdf2<const N: usize>(prf: fn(&[u8], &[u8]) -> [u8; N], password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
     let iterations = iterations.max(1);
     let mut dk = Vec::with_capacity(dk_len);
     let mut block_idx = 1u32;
@@ -287,72 +281,40 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len:
         let mut salt_block = Vec::with_capacity(salt.len() + 4);
         salt_block.extend_from_slice(salt);
         salt_block.extend_from_slice(&block_idx.to_be_bytes());
-        let mut u = hmac_sha256(password, &salt_block);
+        let mut u = prf(password, &salt_block);
         let mut t = u;
         for _ in 1..iterations {
-            u = hmac_sha256(password, &u);
+            u = prf(password, &u);
             for (dst, src) in t.iter_mut().zip(u.iter()) {
                 *dst ^= *src;
             }
         }
-        let need = (dk_len - dk.len()).min(32);
+        let need = (dk_len - dk.len()).min(N);
         dk.extend_from_slice(&t[..need]);
         block_idx = block_idx.wrapping_add(1);
     }
     dk
+}
+
+/// Derives `dk_len` bytes with PBKDF2-HMAC-SHA256 (RFC 2898 / PKCS#5 v2.0).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
+    pbkdf2(hmac_sha256, password, salt, iterations, dk_len)
 }
 
 /// RFC 2104 HMAC-SHA512 using `sha2::Sha512`.
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
-    const BLOCK_SIZE: usize = 128;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = Sha512::digest(key);
-        key_block[..64].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut o_pad = [0x5cu8; BLOCK_SIZE];
-    let mut i_pad = [0x36u8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        o_pad[i] ^= key_block[i];
-        i_pad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha512::new();
-    inner.update(i_pad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha512::new();
-    outer.update(o_pad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    hmac::<128, 64>(key, data, |chunks| {
+        let mut h = Sha512::new();
+        for chunk in chunks {
+            h.update(chunk);
+        }
+        h.finalize().into()
+    })
 }
 
 /// Derives `dk_len` bytes with PBKDF2-HMAC-SHA512 (RFC 2898 / PKCS#5 v2.0, used by MEGA v2 login).
 pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iterations: u32, dk_len: usize) -> Vec<u8> {
-    let iterations = iterations.max(1);
-    let mut dk = Vec::with_capacity(dk_len);
-    let mut block_idx = 1u32;
-    while dk.len() < dk_len {
-        let mut salt_block = Vec::with_capacity(salt.len() + 4);
-        salt_block.extend_from_slice(salt);
-        salt_block.extend_from_slice(&block_idx.to_be_bytes());
-        let mut u = hmac_sha512(password, &salt_block);
-        let mut t = u;
-        for _ in 1..iterations {
-            u = hmac_sha512(password, &u);
-            for (dst, src) in t.iter_mut().zip(u.iter()) {
-                *dst ^= *src;
-            }
-        }
-        let need = (dk_len - dk.len()).min(64);
-        dk.extend_from_slice(&t[..need]);
-        block_idx = block_idx.wrapping_add(1);
-    }
-    dk
+    pbkdf2(hmac_sha512, password, salt, iterations, dk_len)
 }
 
 const AES_SBOX: [u8; 256] = [
@@ -1092,6 +1054,33 @@ mod tests {
     }
 
     #[test]
+    fn rfc1320_md4_vectors() {
+        assert_eq!(hex_lower(&md4(b"")), "31d6cfe0d16ae931b73c59d7e0c089c0");
+        assert_eq!(hex_lower(&md4(b"a")), "bde52cb31de33e46245e05fbdbd6fb24");
+        assert_eq!(hex_lower(&md4(b"abc")), "a448017aaf21d8525fc10ae87aa6729d");
+        assert_eq!(hex_lower(&md4(b"message digest")), "d9130a8164549fe818874806e1c7014b");
+        assert_eq!(hex_lower(&md4(b"abcdefghijklmnopqrstuvwxyz")), "d79e1c308aa5bbcdeea8ed63df412da9");
+        assert_eq!(
+            hex_lower(&md4(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")),
+            "043f8582f241db351ce627e153e7f0e4"
+        );
+        assert_eq!(
+            hex_lower(&md4(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890")),
+            "e33b4ddc9c38f2199c3e7b164fcc0536"
+        );
+    }
+
+    #[test]
+    fn rfc2202_hmac_md5_vectors() {
+        assert_eq!(hex_lower(&hmac_md5(&[0x0bu8; 16], b"Hi There")), "9294727a3638bb1c13f48ef8158bfc9d");
+        assert_eq!(hex_lower(&hmac_md5(b"Jefe", b"what do ya want for nothing?")), "750c783e6ab0b503eaa86e310a5db738");
+        assert_eq!(
+            hex_lower(&hmac_md5(&[0xaau8; 80], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd"
+        );
+    }
+
+    #[test]
     fn rfc1321_md5_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
@@ -1106,6 +1095,11 @@ mod tests {
         assert_eq!(
             hex_lower(&hmac_sha512(&[0x0bu8; 20], b"Hi There")),
             "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+        );
+        // RFC 4231 Test Case 6: a key longer than SHA-512's 128-byte block is hashed first.
+        assert_eq!(
+            hex_lower(&hmac_sha512(&[0xaau8; 131], b"Test Using Larger Than Block-Size Key - Hash Key First")),
+            "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
         );
         // PBKDF2-HMAC-SHA512 vector ("password", "salt", 1, 32)
         assert_eq!(

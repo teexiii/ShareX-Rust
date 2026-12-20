@@ -1,5 +1,5 @@
-//! The compositor against the C# one: every case of `Cases.Compositor` in `scripts/photo-editor-parity/Program.cs`,
-//! compared with `tests/golden/compositor.bin`.
+//! The compositor against the C# one: every case compared with `tests/golden/compositor.bin`, which the C# core
+//! wrote.
 
 mod common;
 
@@ -8,10 +8,6 @@ use std::collections::HashMap;
 use common::*;
 use sharex_photo_editor::tiny_skia::Pixmap;
 use sharex_photo_editor::{Color, Layer, LayerBlendMode, Mask, PointI, RectI, Surface, compositor};
-
-fn f(v: f32) -> String {
-    v.to_string()
-}
 
 fn flat(layers: Vec<Layer>) -> Pixmap {
     compositor::flatten(&doc(layers))

@@ -1,10 +1,9 @@
-//! The tool framework and the first tools against C# (`scripts/photo-editor-parity/Part13.cs`): every scripted
-//! scenario in `tools_cases.txt` runs here as it ran there, through a host like C#'s `TestHost`, and the state after
-//! each step, the options bar included, is compared with `tools.txt`.
+//! The tool framework and the first tools against goldens written from the C# core: every scripted scenario in
+//! `tools_cases.txt` runs here as it ran in C#, through a host like the one C# ran it in, and the state after each
+//! step, the options bar included, is compared with `tools.txt`.
 
 mod common;
 
-use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -43,7 +42,7 @@ fn through_decimal(v: f64) -> f64 {
     v
 }
 
-/// C#'s `TestHost`.
+/// An editor host like the one C# ran the scenarios in.
 struct TestHost {
     document: Option<PhotoDocument>,
     view: Option<DocumentView>,
@@ -198,7 +197,7 @@ impl EditorHost for TestHost {
     fn stop_timer(&mut self, _tool: ToolId) {
         self.timer = None;
     }
-    /// Run at once, as C#'s `TestHost` does.
+    /// Run at once, as the C# host did.
     fn run_busy(&mut self, job: BusyJob) {
         self.busy = Some(job.message);
         let result = (job.work)(&mut |_| {});
@@ -232,7 +231,7 @@ impl EditorHost for TestHost {
     }
 }
 
-/// The options bar flattened as `Part13.Flatten` flattens the C# controls: each control with the option it came
+/// The options bar flattened as the C# controls were flattened for the goldens: each control with the option it came
 /// from, and the value a click on it sets when that is not a plain click.
 fn flatten(options: &[ToolOption]) -> Vec<(&'static str, String, Option<OptionValue>)> {
     let tip = |t: &Option<String>| format!("tip={}", q(t.as_deref()));
@@ -865,7 +864,7 @@ fn describe(layer: &Layer) -> String {
     format!("{}:{what}", q(Some(&layer.name)))
 }
 
-/// A text layer's properties, as `Part13.DescribeText` writes them.
+/// A text layer's properties, as C# wrote them to the goldens.
 fn describe_text(t: &TextContent) -> String {
     let flags: String = [t.bold, t.italic, t.faux_bold, t.faux_italic, t.underline, t.strikethrough, t.all_caps].iter().map(|&b| if b { '1' } else { '0' }).collect();
     format!(
@@ -897,12 +896,6 @@ impl Tool for StubTool {
     }
     fn name(&self) -> &'static str {
         self.name
-    }
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
     }
 }
 
@@ -1962,7 +1955,7 @@ fn tracked_characters_blend_one_by_one() {
     assert!((127..=129).contains(&single), "{single}");
     assert!((190..=193).contains(&doubled), "{doubled}");
     // Faux bold grows each glyph, filled once: still two blends where they overlap, as in Skia.
-    let bold = TextContent { faux_bold: true, ..base.clone() };
+    let bold = TextContent { faux_bold: true, ..base };
     let bold_doubled = max_alpha(&TextContent { text: "HH".into(), tracking: -bold.font().measure_text("H") * 1000.0 / 40.0, ..bold.clone() });
     assert!((127..=129).contains(&max_alpha(&bold)), "{}", max_alpha(&bold));
     assert!((190..=193).contains(&bold_doubled), "{bold_doubled}");

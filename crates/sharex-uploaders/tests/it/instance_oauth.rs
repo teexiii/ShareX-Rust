@@ -13,71 +13,13 @@ use sharex_uploaders::oauth::oauth2::OAuth2ClientConfig;
 use sharex_uploaders::oauth::secrets::{MemorySecretStore, SecretStore};
 use sharex_uploaders::oauth::{OAuth2Info, OAuth2Token, legacy_file_guard};
 use sharex_uploaders::{Job, RouteStore, url};
+use crate::support::{http_get_raw, serve_sequence};
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-
-fn serve_sequence(responses: Vec<(&'static str, &'static str)>) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let rec = recorded.clone();
-    thread::spawn(move || {
-        for (status, body) in responses {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let mut content_length = None;
-            let mut header_end = None;
-            loop {
-                let n = stream.read(&mut tmp).unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if header_end.is_none()
-                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    header_end = Some(pos + 4);
-                    let head = String::from_utf8_lossy(&buf[..pos]);
-                    for line in head.lines() {
-                        if let Some((k, v)) = line.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            content_length = v.trim().parse::<usize>().ok();
-                        }
-                    }
-                }
-                if let Some(end) = header_end
-                    && buf.len() >= end + content_length.unwrap_or(0)
-                {
-                    break;
-                }
-            }
-            rec.lock().unwrap().push(String::from_utf8_lossy(&buf).into_owned());
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(reply.as_bytes());
-        }
-    });
-    (format!("http://{addr}"), recorded)
-}
-
-fn http_get_raw(url_str: &str) -> String {
-    let rest = url_str.strip_prefix("http://").unwrap();
-    let (host_port, path) = rest.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((rest, "/".into()));
-    let mut stream = TcpStream::connect(host_port).unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    let mut out = String::new();
-    stream.read_to_string(&mut out).unwrap();
-    out
-}
 
 /// A "browser" that approves at once: it calls the loopback redirect with a code.
 fn approve(auth_url: &str) {
@@ -504,4 +446,115 @@ fn a_failed_write_back_is_reported_to_the_user() {
     let warning = report.warning.expect("the user is told");
     assert!(warning.contains("sign in") && warning.contains("keyring locked") && !warning.contains("N-R"), "{warning}");
     assert_eq!(cfg.box_oauth2_info.unwrap().token.unwrap().access_token, "N", "this upload still uses the new token");
+}
+
+fn flickr_instance(id: &str, name: &str) -> DestinationInstance {
+    DestinationInstance {
+        id: id.into(),
+        name: name.into(),
+        uploader: "Flickr".into(),
+        accepts: vec![sharex_uploaders::instances::PremadeFileType::Images],
+        settings: json!({ "DirectLink": true }),
+        secret_ref: None,
+    }
+}
+
+#[test]
+fn flickr_oauth1_per_instance_sign_in_isolation_and_sign_out() {
+    let store = MemorySecretStore::new();
+    let mut legacy = UploadersConfig::default();
+    let mut legacy_info = sharex_uploaders::oauth::OAuthInfo::new("legacy-ck", "legacy-cs");
+    legacy_info.user_token = "LEGACY-FLICKR-TOK".into();
+    legacy_info.user_secret = "LEGACY-FLICKR-SEC".into();
+    legacy.flickr_oauth_info = Some(legacy_info);
+    let legacy_before = legacy_bytes(&legacy);
+
+    assert!(instance_oauth::is_oauth1_uploader("Flickr"));
+    assert!(instance_oauth::supports_instance_sign_in("Flickr"));
+    assert_eq!(instance_oauth::account_key_for("Flickr"), Some("FlickrOAuthInfo"));
+    assert_eq!(instance_oauth::legacy_oauth1_consumer_for("Flickr", &legacy), Some(("legacy-ck".into(), "legacy-cs".into())));
+
+    let mut a = flickr_instance("fl-a", "Flickr A");
+    a.settings["FlickrOAuthInfo"] = json!({ "ConsumerKey": "ck-a", "ConsumerSecret": "cs-a" });
+    sharex_uploaders::instance_secrets::seal_instance(&store, &mut a, None).unwrap();
+    assert!(!is_signed_in(&store, &a));
+    assert_eq!(instance_oauth::resolve_oauth1_consumer(&store, &a, None).unwrap(), ("ck-a".into(), "cs-a".into()));
+
+    // Instance B falls back to legacy consumer key/secret (never legacy tokens).
+    let b = flickr_instance("fl-b", "Flickr B");
+    assert_eq!(
+        instance_oauth::resolve_oauth1_consumer(&store, &b, instance_oauth::legacy_oauth1_consumer_for("Flickr", &legacy)).unwrap(),
+        ("legacy-ck".into(), "legacy-cs".into())
+    );
+
+    // Mock OAuth 1.0a request_token + access_token for A.
+    let (base, recorded) = serve_sequence(vec![
+        ("200 OK", "oauth_callback_confirmed=true&oauth_token=REQ-A&oauth_token_secret=REQ-SEC-A"),
+        ("200 OK", "oauth_token=USER-TOK-A&oauth_token_secret=USER-SEC-A"),
+    ]);
+    let endpoints = instance_oauth::OAuth1Endpoints {
+        request_token_url: format!("{base}/request_token"),
+        authorize_url: format!("{base}/authorize"),
+        access_token_url: format!("{base}/access_token"),
+    };
+    let pending = instance_oauth::begin_oauth1_at(&Job::default(), "Flickr", ("ck-a".into(), "cs-a".into()), &endpoints).unwrap();
+    assert!(pending.url.starts_with(&format!("{base}/authorize?oauth_token=REQ-A")), "unexpected OAuth1 authorize URL prefix");
+    assert!(pending.url.ends_with("&perms=write"), "unexpected OAuth1 authorize URL suffix");
+
+    // Complete using a full callback URL containing oauth_verifier.
+    let signed = instance_oauth::complete_oauth1(
+        &Job::default(),
+        &pending,
+        "https://getsharex.com/callback/?oauth_token=REQ-A&oauth_verifier=VERIF-123#frag",
+    )
+    .unwrap();
+    instance_oauth::commit_oauth1_sign_in(&store, &mut a, &signed).unwrap();
+    assert!(is_signed_in(&store, &a));
+    assert!(!is_signed_in(&store, &b));
+    assert!(recorded.lock().unwrap()[1].contains("oauth_verifier=VERIF-123"));
+
+    // Tokens and consumer secret MUST NOT appear in instance JSON (FileTypeRoutes.json).
+    let a_json = serde_json::to_string(&a).unwrap();
+    for needle in ["cs-a", "USER-TOK-A", "USER-SEC-A", "REQ-A", "REQ-SEC-A", "VERIF-123"] {
+        assert!(!a_json.contains(needle), "Flickr instance JSON leaked a sensitive value");
+    }
+    assert!(a_json.contains("\"ConsumerKey\":\"ck-a\""), "{a_json}");
+    assert!(!sharex_uploaders::instance_secrets::has_inline_secrets(&a.settings));
+
+    // Hydrating A applies A's own tokens, never legacy's.
+    let (cfg_a, _) = try_apply_instance_to_config_with_secrets(&legacy, &a, Some(&store)).unwrap();
+    let info_a = cfg_a.flickr_oauth_info.unwrap();
+    assert_eq!(info_a.consumer_key, "ck-a");
+    assert_eq!(info_a.consumer_secret, "cs-a");
+    assert_eq!(info_a.user_token, "USER-TOK-A");
+    assert_eq!(info_a.user_secret, "USER-SEC-A");
+    assert_eq!(legacy_bytes(&legacy), legacy_before);
+
+    // Sign out A: clears user tokens, preserves ConsumerKey + consumer_secret so A can sign in again.
+    sign_out_instance(&store, &mut a).unwrap();
+    assert!(!is_signed_in(&store, &a));
+    assert_eq!(instance_oauth::resolve_oauth1_consumer(&store, &a, None).unwrap(), ("ck-a".into(), "cs-a".into()));
+    let (cfg_a_out, _) = try_apply_instance_to_config_with_secrets(&legacy, &a, Some(&store)).unwrap();
+    let info_a_out = cfg_a_out.flickr_oauth_info.unwrap();
+    assert!(info_a_out.user_token.is_empty() && info_a_out.user_secret.is_empty(), "signed-out instance must not inherit legacy tokens");
+    assert_eq!(legacy_bytes(&legacy), legacy_before);
+
+    // Also verify B (unsealed) is untouched.
+    assert!(b.secret_ref.is_none());
+}
+
+#[test]
+fn normalize_pasted_verifier_handles_pins_callbacks_and_rejects_bad_input() {
+    use sharex_uploaders::oauth::pasted::normalize_pasted_verifier;
+    assert_eq!(normalize_pasted_verifier("  123-456-789  ").unwrap(), "123-456-789");
+    assert_eq!(
+        normalize_pasted_verifier("https://getsharex.com/callback/?oauth_token=abc&oauth_verifier=xyz789#done").unwrap(),
+        "xyz789"
+    );
+    assert!(normalize_pasted_verifier("").is_err());
+    assert!(normalize_pasted_verifier("   ").is_err());
+    assert!(normalize_pasted_verifier("abc def").is_err());
+    assert!(normalize_pasted_verifier("https://getsharex.com/callback/?error=denied").is_err());
+    assert!(normalize_pasted_verifier("https://getsharex.com/callback/?oauth_token=only").is_err());
+    assert!(normalize_pasted_verifier("https://getsharex.com/callback/?oauth_verifier=a&oauth_verifier=b").is_err());
 }

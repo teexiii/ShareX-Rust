@@ -717,9 +717,6 @@ fn gradient_overlay(source: &RgbaImage, v: &Values) -> RgbaImage {
 // ---------------------------------------------------------------------------------------------------------------------
 // Image
 
-/// `SKCubicResampler.Mitchell`.
-const MITCHELL: Sampling = Sampling::Cubic { b: 1.0 / 3.0, c: 1.0 / 3.0 };
-
 /// `DrawingEffectHelpers.GetSamplingOptions` of a `DrawingInterpolationMode` index.
 fn sampling_of(mode: usize) -> Sampling {
     match mode {
@@ -1420,32 +1417,6 @@ fn get_position(placement: usize, offset: (i32, i32), background: (i32, i32), ob
     }
 }
 
-/// `Environment.ExpandEnvironmentVariables`: each `%NAME%` of a variable that exists is replaced by its value; other
-/// text, and `%NAME%` of a variable that does not exist, is kept as it is (the closing `%` may open the next name).
-fn expand_environment(text: &str) -> String {
-    expand_environment_with(text, |name| if name.is_empty() || name.contains(['=', '\0']) { None } else { std::env::var(name).ok() })
-}
-
-fn expand_environment_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut last = 0;
-    while last < text.len() {
-        let from = last + text[last..].chars().next().map_or(1, char::len_utf8);
-        let Some(pos) = text[from..].find('%').map(|p| p + from) else { break };
-        if text.as_bytes()[last] == b'%' {
-            if let Some(value) = lookup(&text[last + 1..pos]) {
-                result.push_str(&value);
-                last = pos + 1;
-                continue;
-            }
-        }
-        result.push_str(&text[last..pos]);
-        last = pos;
-    }
-    result.push_str(&text[last.min(text.len())..]);
-    result
-}
-
 /// `DrawingEffectHelpers.ExpandVariables`: a path trimmed, its environment variables expanded.
 fn expand_variables(path: &str) -> String {
     if path.trim().is_empty() {
@@ -1495,13 +1466,6 @@ impl RectI {
 /// The source as a canvas to draw on (`source.Copy()` and `new SKCanvas(result)`).
 fn canvas(source: &RgbaImage) -> Pixmap {
     to_pixmap(source)
-}
-
-/// A solid-color paint with antialiasing on or off.
-fn solid(c: Px, anti_alias: bool) -> tiny_skia::Paint<'static> {
-    let mut p = paint(c);
-    p.anti_alias = anti_alias;
-    p
 }
 
 /// A stroke of `width` with `cap` and `join` (Skia's defaults: butt caps, miter joins with a limit of 4).
@@ -1564,97 +1528,8 @@ fn round_rect_path(rect: Rect, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-/// How an image is sampled (`SKSamplingOptions`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Sampling {
-    Nearest,
-    /// `SKFilterMode.Linear` without mipmaps.
-    Linear,
-    /// `SKCubicResampler` with its B and C.
-    Cubic { b: f32, c: f32 },
-}
-
 /// `SKCubicResampler.CatmullRom`.
 const CATMULL_ROM: Sampling = Sampling::Cubic { b: 0.0, c: 0.5 };
-
-/// The Mitchell-Netravali cubic of `b` and `c` at distance `x`.
-fn cubic_weight(x: f32, b: f32, c: f32) -> f32 {
-    let x = x.abs();
-    if x < 1.0 {
-        ((12.0 - 9.0 * b - 6.0 * c) * x * x * x + (-18.0 + 12.0 * b + 6.0 * c) * x * x + (6.0 - 2.0 * b)) / 6.0
-    } else if x < 2.0 {
-        ((-b - 6.0 * c) * x * x * x + (6.0 * b + 30.0 * c) * x * x + (-12.0 * b - 48.0 * c) * x + (8.0 * b + 24.0 * c)) / 6.0
-    } else {
-        0.0
-    }
-}
-
-/// A premultiplied image to sample, edges clamped or repeated (`SKShaderTileMode.Clamp` / `Repeat`).
-struct Sampler<'a> {
-    px: &'a [tiny_skia::PremultipliedColorU8],
-    w: i32,
-    h: i32,
-    repeat: bool,
-    sampling: Sampling,
-}
-
-impl<'a> Sampler<'a> {
-    fn new(image: &'a Pixmap, sampling: Sampling, repeat: bool) -> Self {
-        Self { px: image.pixels(), w: image.width() as i32, h: image.height() as i32, repeat, sampling }
-    }
-
-    #[inline]
-    fn texel(&self, x: i32, y: i32) -> [f32; 4] {
-        let (x, y) = if self.repeat { (x.rem_euclid(self.w), y.rem_euclid(self.h)) } else { (x.clamp(0, self.w - 1), y.clamp(0, self.h - 1)) };
-        let p = self.px[(y * self.w + x) as usize];
-        [p.red() as f32, p.green() as f32, p.blue() as f32, p.alpha() as f32]
-    }
-
-    /// The premultiplied color (0..255) at image point (`u`, `v`), pixel centers at half coordinates.
-    pub fn sample(&self, u: f32, v: f32) -> [f32; 4] {
-        match self.sampling {
-            // Skia biases nearest sampling down by one 16.16 fixed-point step, so a point exactly on a pixel edge
-            // takes the pixel before it.
-            Sampling::Nearest => self.texel((u - 1.0 / 65536.0).floor() as i32, (v - 1.0 / 65536.0).floor() as i32),
-            Sampling::Linear => {
-                let (cx, cy) = (u - 0.5, v - 0.5);
-                let (x0, y0) = (cx.floor(), cy.floor());
-                let (tx, ty) = (cx - x0, cy - y0);
-                let (x0, y0) = (x0 as i32, y0 as i32);
-                let (a, b, c, d) = (self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1));
-                std::array::from_fn(|i| {
-                    let top = a[i] + (b[i] - a[i]) * tx;
-                    let bottom = c[i] + (d[i] - c[i]) * tx;
-                    top + (bottom - top) * ty
-                })
-            }
-            Sampling::Cubic { b, c } => {
-                let (cx, cy) = (u - 0.5, v - 0.5);
-                let (x0, y0) = (cx.floor(), cy.floor());
-                let (tx, ty) = (cx - x0, cy - y0);
-                let (x0, y0) = (x0 as i32, y0 as i32);
-                let wx = [cubic_weight(1.0 + tx, b, c), cubic_weight(tx, b, c), cubic_weight(1.0 - tx, b, c), cubic_weight(2.0 - tx, b, c)];
-                let wy = [cubic_weight(1.0 + ty, b, c), cubic_weight(ty, b, c), cubic_weight(1.0 - ty, b, c), cubic_weight(2.0 - ty, b, c)];
-                let mut out = [0.0f32; 4];
-                for (j, wyj) in wy.iter().enumerate() {
-                    let mut row = [0.0f32; 4];
-                    for (i, wxi) in wx.iter().enumerate() {
-                        let t = self.texel(x0 - 1 + i as i32, y0 - 1 + j as i32);
-                        for k in 0..4 {
-                            row[k] += t[k] * wxi;
-                        }
-                    }
-                    for k in 0..4 {
-                        out[k] += row[k] * wyj;
-                    }
-                }
-                // Skia clamps a cubic's overshoot: alpha into 0..1, colors into 0..alpha.
-                let a = out[3].clamp(0.0, 255.0);
-                [out[0].clamp(0.0, a), out[1].clamp(0.0, a), out[2].clamp(0.0, a), a]
-            }
-        }
-    }
-}
 
 /// Draws an image over `region` of `canvas` (clipped to it): each pixel samples the image at `to_image` of its center,
 /// is scaled by `alpha` / 255 (`SKColorFilter.CreateBlendMode(white with alpha, Modulate)`) and blended with `mode`
@@ -1715,35 +1590,17 @@ struct Font<'a> {
     italic: bool,
 }
 
-/// `SKFontMetrics`: `ascent` above the baseline (negative), `descent` below it, `leading` between lines.
-struct Metrics {
-    ascent: f32,
-    descent: f32,
-    leading: f32,
-}
-
-/// Arial's ascent + descent and line gap per pixel of size (its `hhea`/`OS/2` values 1854 + 434 and 67 of 2048).
-const ASCENT_PLUS_DESCENT: f32 = (1854.0 + 434.0) / 2048.0;
-
-const LEADING: f32 = 67.0 / 2048.0;
-
 impl Font<'_> {
     fn spec(&self) -> FontSpec<'_> {
         FontSpec::new(self.family, self.size, self.bold, self.italic)
     }
 
-    /// The font's metrics. The shared text engine gives only where it puts the first baseline, centred in a line of
-    /// `LINE_HEIGHT` x size, which fixes ascent - descent; ascent + descent and the line gap are taken as Arial's
-    /// (exact for the default font, close for most others).
-    fn metrics(&self) -> Metrics {
+    /// The font's metrics: the text backend's, else the shared text engine's ([`engine_metrics`]).
+    fn metrics(&self) -> FontMetrics {
         if let Some(backend) = text_backend() {
-            let m = backend.metrics(&self.spec());
-            return Metrics { ascent: m.ascent, descent: m.descent, leading: m.leading };
+            return backend.metrics(&self.spec());
         }
-        let baseline = text_path("H", self.family, self.size, self.bold, self.italic).baseline;
-        let difference = 2.0 * baseline - self.size * sharex_render::text::LINE_HEIGHT;
-        let sum = ASCENT_PLUS_DESCENT * self.size;
-        Metrics { ascent: -(sum + difference) / 2.0, descent: (sum - difference) / 2.0, leading: LEADING * self.size }
+        engine_metrics(self.family, self.size, self.bold, self.italic)
     }
 
     /// `SKFont.GetTextPath(line, (0, 0))` and `SKFont.MeasureText(line)`: the glyph outlines with the baseline at
@@ -1776,6 +1633,7 @@ fn split_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::effects::test_util::run;
     use crate::effects::Value;
 
     /// The effects that add a border, a frame, a shadow or a reflection around the image: they make it bigger.
@@ -1799,16 +1657,6 @@ mod tests {
     /// An opaque 16 x 12 gradient.
     pub(super) fn sample() -> RgbaImage {
         RgbaImage::from_fn(16, 12, |x, y| image::Rgba([(x * 15) as u8, (y * 20) as u8, 90, 255]))
-    }
-
-    pub(super) fn run(id: &str, src: &RgbaImage, set: &[(&str, Value)]) -> RgbaImage {
-        let d = crate::effects::find(id).expect("effect exists");
-        let mut v = d.defaults();
-        for (k, value) in set {
-            assert!(v.index_of(k).is_some(), "{id} has {k}");
-            v.set_key(k, value.clone());
-        }
-        d.apply(src, &v)
     }
 
     #[test]
@@ -1895,22 +1743,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_variables_expand_like_dotnet() {
-        let lookup = |name: &str| match name {
-            "A" => Some("x".to_string()),
-            "PATHY" => Some(r"C:\p".to_string()),
-            _ => None,
-        };
-        let e = |s: &str| expand_environment_with(s, lookup);
-        assert_eq!(e("%A%"), "x");
-        assert_eq!(e("a%A%b%A%c"), "axbxc");
-        assert_eq!(e(r"%PATHY%\f.png"), r"C:\p\f.png");
-        assert_eq!(e("%NOPE%"), "%NOPE%");
-        assert_eq!(e("%NOPE%A%"), "%NOPEx", "the closing % of a missing name opens the next one");
-        assert_eq!(e("100%"), "100%");
-        assert_eq!(e("%%A%"), "%x", "checked against .NET");
-        assert_eq!(e("ü%A%ö"), "üxö");
-        assert_eq!(e("%width"), "%width");
+    fn expand_variables_trims_the_path() {
         assert_eq!(expand_variables("   "), "");
         assert_eq!(expand_variables("  a.png "), "a.png");
     }

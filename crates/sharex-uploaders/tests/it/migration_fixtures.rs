@@ -1,6 +1,7 @@
 //! SC-01 / SC-02: migrating the ShareX 18 fixtures never touches the legacy `UploadersConfig.json`, never puts a
 //! credential in the routes table, and reports what it created.
 
+use crate::support::assert_same;
 use serde_json::Value;
 use sharex_core::settings::{ApplicationConfig, HotkeysConfig};
 use sharex_uploaders::UploadersConfig;
@@ -86,6 +87,7 @@ fn without_id(line: &str) -> String {
 
 #[test]
 fn migration_report_lists_the_expected_instances_and_routes() {
+    sharex_l10n::set_language("en");
     let (app, hotkeys, uploaders, _) = load(UPLOADERS[1].1);
     let store = MemorySecretStore::new();
     let migrated = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, Some(&store));
@@ -145,39 +147,6 @@ fn the_plain_reference_config_migrates_without_instances_of_its_own() {
 // SC-02: hotkeys that carry their own destinations, as ShareX 18 HotkeysConfig.json has them
 // (Hotkeys #5-#7: Imgur images, a Dropbox file destination, custom uploader index 1, a Pastebin
 // text destination, and a shortener / FTP / screenshots-folder override).
-
-/// The JSON comparison config_roundtrip.rs uses, copied so this file checks the extended hotkeys
-/// fixture the same way.
-fn first_difference(path: &str, a: &Value, b: &Value) -> Option<String> {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            for (k, v) in x {
-                match y.get(k) {
-                    None => return Some(format!("{path}/{k} was dropped")),
-                    Some(w) => {
-                        if let Some(d) = first_difference(&format!("{path}/{k}"), v, w) {
-                            return Some(d);
-                        }
-                    }
-                }
-            }
-            y.keys().find(|k| !x.contains_key(*k)).map(|k| format!("{path}/{k} was added"))
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            if x.len() != y.len() {
-                return Some(format!("{path} has {} items, was {}", y.len(), x.len()));
-            }
-            x.iter().zip(y).enumerate().find_map(|(i, (v, w))| first_difference(&format!("{path}/{i}"), v, w))
-        }
-        _ => (a != b).then(|| format!("{path}: {a} became {b}")),
-    }
-}
-
-fn assert_same(name: &str, original: &Value, written: &Value) {
-    if let Some(d) = first_difference("", original, written) {
-        panic!("{name} does not round trip: {d}");
-    }
-}
 
 #[test]
 fn hotkeys_fixture_with_destination_overrides_round_trips() {
@@ -263,7 +232,7 @@ fn migration_maps_only_the_three_file_type_destinations_of_a_hotkey() {
     assert_ne!(app.default_task_settings.url_sharing_service_destination, hk7.url_sharing_service_destination);
     assert!(!hk7.use_default_after_upload_job);
     assert_eq!(
-        serde_json::to_value(&hk7.after_upload_job).unwrap(),
+        serde_json::to_value(hk7.after_upload_job).unwrap(),
         Value::String("UseURLShortener, CopyURLToClipboard".into())
     );
     assert!(hk7.override_ftp);
@@ -660,6 +629,7 @@ fn repair_maps_overrides_onto_an_existing_migrated_table() {
 
 #[test]
 fn repair_refuses_ambiguous_swapped_or_edited_matches_and_keeps_existing_overrides() {
+    sharex_l10n::set_language("en");
     let (app, hotkeys, uploaders, _) = load(UPLOADERS[1].1);
     let first = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, Some(&MemorySecretStore::new()));
     let mut table = sharex_uploaders::FileTypeRouteTable::default();
@@ -703,4 +673,156 @@ fn repair_refuses_ambiguous_swapped_or_edited_matches_and_keeps_existing_overrid
     let out = sharex_uploaders::instances::repair_hotkey_overrides(&mut h, &preview, &table);
     assert!(!out.kept.is_empty());
     assert_eq!(h.hotkeys[idx].task_settings.route_overrides[0].instance_id.as_deref(), Some("mine"));
+}
+
+#[test]
+fn preview_migration_holds_no_inline_credentials() {
+    for (name, text) in UPLOADERS {
+        let (app, hotkeys, uploaders, _) = load(text);
+        let migrated = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, None);
+        let json = serde_json::to_string(&migrated.table).unwrap();
+        for (idx, secret) in FAKE_SECRETS.iter().enumerate() {
+            assert!(!json.contains(secret), "{name}: preview routes table leaked credential #{idx}");
+        }
+        assert!(migrated.table.instances.iter().all(|i| !has_inline_secrets(&i.settings)), "{name}");
+    }
+}
+
+#[test]
+fn oauth1_uploaders_migrate_and_seal_tokens_and_consumer_secrets() {
+    use sharex_uploaders::instance_secrets::try_apply_instance_to_config_with_secrets;
+    use sharex_uploaders::oauth::OAuthInfo;
+
+    let (app, hotkeys, mut uploaders, _) = load(UPLOADERS[0].1);
+    uploaders.flickr_oauth_info = Some(OAuthInfo {
+        consumer_key: "flickr-key".into(),
+        consumer_secret: "flickr-csec-1".into(),
+        consumer_private_key: "flickr-priv-1".into(),
+        auth_token: "flickr-atok-1".into(),
+        auth_secret: "flickr-asec-1".into(),
+        auth_verifier: "flickr-aver-1".into(),
+        user_token: "flickr-utok-1".into(),
+        user_secret: "flickr-usec-1".into(),
+        ..Default::default()
+    });
+    // ShareX ships no Photobucket uploader any more: a C# account is kept as an unknown key, and it must neither become
+    // an instance nor reach the routes table.
+    uploaders.other.insert(
+        "PhotobucketOAuthInfo".into(),
+        serde_json::json!({
+            "ConsumerKey": "pb-key",
+            "ConsumerSecret": "pb-csec-1",
+            "AuthToken": "pb-atok-1",
+            "AuthSecret": "pb-asec-1",
+            "UserToken": "pb-utok-1",
+            "UserSecret": "pb-usec-1"
+        }),
+    );
+
+    let oauth1_secrets = [
+        "flickr-csec-1",
+        "flickr-priv-1",
+        "flickr-atok-1",
+        "flickr-asec-1",
+        "flickr-aver-1",
+        "flickr-utok-1",
+        "flickr-usec-1",
+        "pb-csec-1",
+        "pb-atok-1",
+        "pb-asec-1",
+        "pb-utok-1",
+        "pb-usec-1",
+    ];
+
+    // Preview (no secret store) must not keep OAuth1 credentials inline.
+    let preview = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, None);
+    let preview_json = serde_json::to_string(&preview.table).unwrap();
+    for (idx, val) in oauth1_secrets.iter().enumerate() {
+        assert!(!preview_json.contains(val), "preview routes table leaked oauth1 value #{idx}");
+    }
+
+    // Real migration seals every OAuth1 credential into the store.
+    let store = MemorySecretStore::new();
+    let migrated = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, Some(&store));
+    let json = serde_json::to_string(&migrated.table).unwrap();
+    for (idx, val) in oauth1_secrets.iter().enumerate() {
+        assert!(!json.contains(val), "migrated routes table leaked oauth1 value #{idx}");
+    }
+
+    let flickr = migrated.table.instances.iter().find(|i| i.uploader == "Flickr").expect("Flickr instance");
+    assert!(migrated.table.instances.iter().all(|i| i.uploader != "Photobucket"));
+    assert!(flickr.secret_ref.is_some());
+    assert!(!has_inline_secrets(&flickr.settings));
+
+    // Hydrating against a different legacy account uses only the sealed instance's credentials.
+    let mut other_base = UploadersConfig::default();
+    other_base.flickr_oauth_info = Some(OAuthInfo {
+        consumer_key: "other-key".into(),
+        consumer_secret: "other-csec".into(),
+        user_token: "other-utok".into(),
+        user_secret: "other-usec".into(),
+        ..Default::default()
+    });
+
+    let (hydrated_flickr, _) = try_apply_instance_to_config_with_secrets(&other_base, flickr, Some(&store)).unwrap();
+    let f_info = hydrated_flickr.flickr_oauth_info.as_ref().expect("hydrated FlickrOAuthInfo");
+    assert_eq!(f_info.consumer_key, "flickr-key");
+    assert_eq!(f_info.consumer_secret, "flickr-csec-1");
+    assert_eq!(f_info.consumer_private_key, "flickr-priv-1");
+    assert_eq!(f_info.auth_token, "flickr-atok-1");
+    assert_eq!(f_info.auth_secret, "flickr-asec-1");
+    assert_eq!(f_info.auth_verifier, "flickr-aver-1");
+    assert_eq!(f_info.user_token, "flickr-utok-1");
+    assert_eq!(f_info.user_secret, "flickr-usec-1");
+
+    // Fails closed when the secret store is unavailable.
+    assert!(try_apply_instance_to_config_with_secrets(&other_base, flickr, None).is_err());
+}
+
+#[test]
+fn oauth2_onedrive_box_youtube_migrate_and_seal_credentials() {
+    use sharex_uploaders::instance_secrets::try_apply_instance_to_config_with_secrets;
+    use sharex_uploaders::oauth::{OAuth2Info, OAuth2Token};
+
+    let (app, hotkeys, mut uploaders, _) = load(UPLOADERS[0].1);
+    let make_oauth2 = |prefix: &str| {
+        Some(OAuth2Info {
+            client_id: format!("{prefix}-cid"),
+            client_secret: format!("{prefix}-csec"),
+            token: Some(OAuth2Token {
+                access_token: format!("{prefix}-acc"),
+                refresh_token: format!("{prefix}-ref"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    uploaders.onedrive_v2_oauth2_info = make_oauth2("od");
+    uploaders.box_oauth2_info = make_oauth2("bx");
+    uploaders.youtube_oauth2_info = make_oauth2("yt");
+
+    let store = MemorySecretStore::new();
+    let migrated = migrate_from_legacy_with_secrets(&app, &hotkeys, &uploaders, Some(&store));
+    let json = serde_json::to_string(&migrated.table).unwrap();
+    for marker in ["od-csec", "od-acc", "od-ref", "bx-csec", "bx-acc", "bx-ref", "yt-csec", "yt-acc", "yt-ref"] {
+        assert!(!json.contains(marker), "migrated table leaked oauth2 credential");
+    }
+
+    for (uploader, prefix) in [("OneDrive", "od"), ("Box", "bx"), ("YouTube", "yt")] {
+        let inst = migrated.table.instances.iter().find(|i| i.uploader == uploader).expect("seeded OAuth2 instance");
+        assert!(inst.secret_ref.is_some(), "{uploader} must have secret_ref");
+        assert!(!has_inline_secrets(&inst.settings), "{uploader} must not have inline secrets");
+        let (cfg, _) = try_apply_instance_to_config_with_secrets(&UploadersConfig::default(), inst, Some(&store)).unwrap();
+        let info = match uploader {
+            "OneDrive" => cfg.onedrive_v2_oauth2_info.as_ref().unwrap(),
+            "Box" => cfg.box_oauth2_info.as_ref().unwrap(),
+            "YouTube" => cfg.youtube_oauth2_info.as_ref().unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(info.client_id, format!("{prefix}-cid"));
+        assert_eq!(info.client_secret, format!("{prefix}-csec"));
+        let tok = info.token.as_ref().unwrap();
+        assert_eq!(tok.access_token, format!("{prefix}-acc"));
+        assert_eq!(tok.refresh_token, format!("{prefix}-ref"));
+    }
 }

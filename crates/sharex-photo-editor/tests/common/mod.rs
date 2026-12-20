@@ -1,5 +1,5 @@
-//! Inputs and goldens shared by the parity tests. The patterns are the same integer formulas as
-//! `scripts/photo-editor-parity/Fixtures.cs`, and the dumps print what `Dump` there prints.
+//! Inputs and goldens shared by the parity tests. The patterns are the same integer formulas C# made the goldens'
+//! inputs with, and the dumps print what C#'s dumps printed.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -7,18 +7,18 @@ use std::fmt::Write;
 use std::path::Path;
 
 use sharex_photo_editor::tiny_skia::Pixmap;
-use sharex_photo_editor::{Color, Layer, LayerContent, Mask, PhotoDocument, PointI, Surface, color};
+use sharex_photo_editor::{Color, Layer, LayerContent, Mask, PhotoDocument, Point, PointI, Rect, Surface, color};
 
 pub mod project_doc;
 
-/// The images `Part6.Files` writes: name, and whether the pixels are opaque.
+/// The images C# wrote to `tests/golden/io`: name, and whether the pixels are opaque.
 pub fn image_files() -> [(&'static str, bool); 8] {
     [("png.png", false), ("jpeg.jpg", true), ("lossless.webp", false), ("lossy.webp", false), ("bmp.bmp", false), ("opaque.bmp", true), ("gif.gif", false), ("tiff.tif", false)]
 }
 
 pub const SIZE: i32 = 16;
 
-/// A premultiplied `0xAARRGGBB` pixel of a test pattern (`Fixtures.Pattern`).
+/// A premultiplied `0xAARRGGBB` pixel of a test pattern.
 pub fn pattern(kind: i32, x: i32, y: i32, w: i32, h: i32) -> u32 {
     let (a, r, g, b) = match kind {
         0 => ([255, 255, 200, 128, 64, 0][((x / 3 + y / 5) % 6) as usize], x * 255 / (w - 1), y * 255 / (h - 1), ((x ^ y) * 16) & 255),
@@ -71,7 +71,7 @@ pub fn raster_at(name: &str, kind: i32, w: i32, h: i32, ox: i32, oy: i32) -> Lay
     Layer::raster(name, surface(kind, w, h), PointI::new(ox, oy))
 }
 
-/// A 16 x 16 document with no background holding these layers, the top one active (`Fixtures.Doc`).
+/// A 16 x 16 document with no background holding these layers, the top one active.
 pub fn doc(layers: Vec<Layer>) -> PhotoDocument {
     let mut doc = PhotoDocument::with_options(SIZE, SIZE, 72.0, false, None);
     doc.title = "Test".into();
@@ -180,11 +180,40 @@ pub fn compare_all(golden: &str, produced: &HashMap<String, Pixmap>, tolerance: 
     assert!(failures.is_empty(), "{golden}:\n{}", failures.join("\n"));
 }
 
+/// A float as C# prints it in the dumps.
+pub fn f(v: f32) -> String {
+    v.to_string()
+}
+
+pub fn p(v: Point) -> String {
+    format!("{},{}", f(v.x), f(v.y))
+}
+
+pub fn r(v: Rect) -> String {
+    format!("{},{},{},{}", f(v.left), f(v.top), f(v.right), f(v.bottom))
+}
+
+/// A float written as its bits (`f` and eight hex digits), as [`bits`] writes it.
+pub fn float(token: &str) -> f32 {
+    f32::from_bits(u32::from_str_radix(token.strip_prefix('f').expect("a float"), 16).unwrap())
+}
+
+/// A color written as `r:g:b:a`.
+pub fn color_of(token: &str) -> Color {
+    let c: Vec<u8> = token.split(':').map(|v| v.parse().unwrap()).collect();
+    Color::rgba(c[0], c[1], c[2], c[3])
+}
+
+/// Whether this platform rasterizes glyph masks as the C# goldens did.
+pub fn glyph_masks_available() -> bool {
+    cfg!(windows)
+}
+
 pub fn b(v: bool) -> &'static str {
     if v { "1" } else { "0" }
 }
 
-/// The document's structure as `Dump.Document` prints it.
+/// The document's structure as C#'s dump printed it.
 pub fn dump_document(doc: &PhotoDocument) -> String {
     let mut s = String::new();
     let name = |id: Option<u64>| id.and_then(|id| doc.find_layer(id)).map_or("-".to_string(), |l| format!("\"{}\"", l.name));
@@ -458,7 +487,7 @@ pub fn compare_text(name: &str, produced: &str, allowed: &dyn Fn(&str) -> Tol) {
 "));
 }
 
-/// `Part7.Blobs`.
+/// A 30 x 24 mask of blobs: a disc, a box with a hole and a few partly covered pixels.
 pub fn blobs() -> Mask {
     let (w, h) = (30, 24);
     let mut data = vec![0u8; (w * h) as usize];

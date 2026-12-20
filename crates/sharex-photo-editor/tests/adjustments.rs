@@ -1,7 +1,6 @@
 //! Parity tests for the imaging port's second part (PE-03 part 2): `Adjustments`, `ColorMatch`, `HdrToning`,
-//! `FloodFill` and adjustment layers in the compositor, against what `scripts/photo-editor-parity/Part8.cs` writes
-//! from the C# code. The settings of every case are read from `adjustments_cases.txt`, which C# writes, so both sides
-//! run the same settings.
+//! `FloodFill` and adjustment layers in the compositor, against goldens written from the C# core. The settings of
+//! every case are read from `adjustments_cases.txt`, which C# wrote, so both sides run the same settings.
 
 mod common;
 
@@ -18,15 +17,6 @@ use sharex_photo_editor::{
 };
 
 const WEIGHTED_AREA: RectI = RectI::new(3, 2, 13, 15);
-
-fn float(token: &str) -> f32 {
-    f32::from_bits(u32::from_str_radix(token.strip_prefix('f').expect("a float"), 16).unwrap())
-}
-
-fn color_of(token: &str) -> Color {
-    let c: Vec<u8> = token.split(':').map(|v| v.parse().unwrap()).collect();
-    Color::rgba(c[0], c[1], c[2], c[3])
-}
 
 fn colors(field: &str) -> Vec<Color> {
     if field.is_empty() { Vec::new() } else { field.split(',').map(color_of).collect() }
@@ -50,7 +40,7 @@ fn points(field: &str) -> Option<Vec<Point>> {
     )
 }
 
-/// The settings cases `Part8.Describe` writes: name, settings, and the table file of a Color Lookup.
+/// The settings cases C# wrote: name, settings, and the table file of a Color Lookup.
 fn cases() -> Vec<(String, AdjustmentSettings)> {
     let lut_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/lut");
     read_text("adjustments_cases.txt")
@@ -91,7 +81,7 @@ fn weight(x: i32, y: i32) -> f32 {
     mask(0).get(x, y) as f32 / 255.0
 }
 
-/// What `Part8.Write` puts in `adjustments.bin`, by name: images, and masks under `mask/`.
+/// What C# put in `adjustments.bin`, by name: images, and masks under `mask/`.
 fn produced(cases: &[(String, AdjustmentSettings)]) -> (HashMap<String, Pixmap>, HashMap<String, Mask>) {
     let mut images = HashMap::new();
     let mut masks = HashMap::new();
@@ -200,7 +190,7 @@ fn produced(cases: &[(String, AdjustmentSettings)]) -> (HashMap<String, Pixmap>,
         d.add_to_group(root, isolated, None);
         d.add_to_group(root, pass, None);
         d.add_to_group(isolated_id, raster_at("Inner", 2, 12, 12, 2, 2), None);
-        d.add_to_group(isolated_id, Layer::adjustment("Adjust", settings.clone()), None);
+        d.add_to_group(isolated_id, Layer::adjustment("Adjust", settings), None);
         d.add_to_group(pass_id, masked, None);
         images.insert(format!("layer/{name}/groups"), compositor::flatten(&d));
     }

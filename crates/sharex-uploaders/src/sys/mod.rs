@@ -3,6 +3,9 @@
 //! All `cfg(target_os)` code in this crate lives under `src/sys/`.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub mod lock;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -10,6 +13,8 @@ mod linux;
 mod macos;
 #[cfg(target_os = "windows")]
 mod sspi;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_ntauth;
 #[cfg(target_os = "windows")]
 mod windows;
 
@@ -66,20 +71,21 @@ pub fn system_proxy(target: &str) -> Option<String> {
     }
 }
 
-/// An NTLM or Negotiate sign-in to a proxy, through the operating system: SSPI on Windows, as .NET uses it there.
-/// Elsewhere .NET goes through GSSAPI; that is not done here (#1638), so [`NtAuth::AVAILABLE`] is false and the
-/// proxy's other schemes are used.
+/// An NTLM or Negotiate sign-in to a proxy: SSPI on Windows (as .NET uses it there), and NTLMv2 / SPNEGO plus
+/// dynamically loaded GSSAPI (`libgssapi_krb5` / `GSS.framework`) on Linux and macOS (#1638).
 pub(crate) struct NtAuth {
     #[cfg(target_os = "windows")]
     inner: sspi::NtAuth,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    inner: unix_ntauth::NtAuth,
 }
 
 impl NtAuth {
     /// Whether this platform signs in with NTLM and Negotiate.
-    pub(crate) const AVAILABLE: bool = cfg!(target_os = "windows");
+    pub(crate) const AVAILABLE: bool = cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos"));
 
     /// A sign-in with `package` ("NTLM" or "Negotiate") to the proxy `host`, with `credentials` (user name and
-    /// password, the domain left empty as `NetworkCredential` leaves it) or, when `None`, the logged-on user's.
+    /// password, including `DOMAIN\user` or `user@domain`) or, when `None`, the logged-on user's credentials.
     pub(crate) fn new(package: &str, host: &str, credentials: Option<(&str, &str)>) -> Result<Self, String> {
         #[cfg(target_os = "windows")]
         {
@@ -88,7 +94,11 @@ impl NtAuth {
             let credentials = credentials.map(|(user, password)| (user, "", password));
             sspi::NtAuth::new(package, &format!("HTTP/{name}"), credentials).map(|inner| Self { inner })
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            unix_ntauth::NtAuth::new(package, host, credentials).map(|inner| Self { inner })
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = (package, host, credentials);
             Err("NTLM and Negotiate are not spoken on this platform".into())
@@ -98,9 +108,9 @@ impl NtAuth {
     /// The next token for the proxy, given its last challenge token (empty to start): `Ok(None)` when there is
     /// nothing more to send.
     pub(crate) fn step(&mut self, challenge: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         return self.inner.step(challenge);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         {
             let _ = challenge;
             Ok(None)
@@ -109,9 +119,9 @@ impl NtAuth {
 
     /// Whether the sign-in is finished on this side.
     pub(crate) fn is_complete(&self) -> bool {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         return self.inner.is_complete();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
         true
     }
 }
@@ -121,8 +131,44 @@ pub fn set_owner_only_permissions(path: &Path) -> std::io::Result<()> {
     sharex_core::sys::set_owner_only_permissions(path)
 }
 
+/// The secret store the operating system offers, or the one the tests set instead of it (#1817).
+///
+/// The keys are the service and the account the secret is kept under, as the operating system's store has them.
+pub trait OsSecrets: Send + Sync {
+    /// The secret of `account` in `service`, or none when the store does not hold it.
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, OsSecretError>;
+    /// Puts `secret` in the store, replacing the one that was there.
+    fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), OsSecretError>;
+    /// Removes the secret of `account` from the store. Removing what is not there is not an error.
+    fn delete(&self, service: &str, account: &str) -> Result<(), OsSecretError>;
+}
+
+/// The secret store the tests set instead of the operating system's one.
+static TEST_SECRETS: OnceLock<Mutex<Option<Arc<dyn OsSecrets>>>> = OnceLock::new();
+
+/// Sets the secret store the tests use instead of the operating system's one, so that the values a settings file keeps
+/// out of itself can be checked on a machine without a Keychain (#1817). `None` puts the operating system's store back.
+/// Only the tests call this: the app and the command line never do.
+pub fn set_test_secret_store(store: Option<Arc<dyn OsSecrets>>) {
+    let slot = TEST_SECRETS.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = store;
+}
+
+/// Whether the tests set a secret store of their own.
+pub fn has_test_secret_store() -> bool {
+    TEST_SECRETS.get().and_then(|s| s.lock().ok()).is_some_and(|s| s.is_some())
+}
+
+/// The secret store the tests set, if any.
+fn test_secret_store() -> Option<Arc<dyn OsSecrets>> {
+    TEST_SECRETS.get()?.lock().ok()?.clone()
+}
+
 /// Reads a secret from the native OS secret store.
 pub fn os_secret_get(service: &str, account: &str) -> Result<Option<String>, OsSecretError> {
+    if let Some(store) = test_secret_store() {
+        return store.get(service, account);
+    }
     #[cfg(target_os = "windows")]
     return windows::secret_get(service, account);
     #[cfg(target_os = "macos")]
@@ -138,6 +184,9 @@ pub fn os_secret_get(service: &str, account: &str) -> Result<Option<String>, OsS
 
 /// Stores or replaces a secret in the native OS secret store.
 pub fn os_secret_set(service: &str, account: &str, secret: &str) -> Result<(), OsSecretError> {
+    if let Some(store) = test_secret_store() {
+        return store.set(service, account, secret);
+    }
     #[cfg(target_os = "windows")]
     return windows::secret_set(service, account, secret);
     #[cfg(target_os = "macos")]
@@ -153,6 +202,9 @@ pub fn os_secret_set(service: &str, account: &str, secret: &str) -> Result<(), O
 
 /// Deletes a secret from the native OS secret store (idempotent if absent).
 pub fn os_secret_delete(service: &str, account: &str) -> Result<(), OsSecretError> {
+    if let Some(store) = test_secret_store() {
+        return store.delete(service, account);
+    }
     #[cfg(target_os = "windows")]
     return windows::secret_delete(service, account);
     #[cfg(target_os = "macos")]
@@ -217,13 +269,14 @@ pub fn dpapi_unprotect_with_entropy(blob: &[u8], entropy: &[u8]) -> Result<Vec<u
 mod tests {
     use super::NtAuth;
 
-    /// NTLM and Negotiate go through SSPI on Windows; elsewhere they are not spoken (D265, D266) and a proxy's other
-    /// schemes are used.
+    /// NTLM and Negotiate are spoken on Windows (SSPI), Linux, and macOS (NTLMv2/SPNEGO + dynamic GSSAPI, #1638).
     #[test]
-    fn ntlm_and_negotiate_are_spoken_on_windows_only() {
-        assert_eq!(NtAuth::AVAILABLE, cfg!(target_os = "windows"));
-        if !NtAuth::AVAILABLE {
-            assert!(NtAuth::new("NTLM", "proxy.example", None).is_err());
+    fn ntlm_and_negotiate_are_spoken_on_desktop_platforms() {
+        assert_eq!(NtAuth::AVAILABLE, cfg!(any(target_os = "windows", target_os = "linux", target_os = "macos")));
+        if NtAuth::AVAILABLE {
+            let secret = crate::crypto::random_alphanumeric(12);
+            assert!(NtAuth::new("NTLM", "proxy.example", Some(("user", &secret))).is_ok());
+            assert!(NtAuth::new("Negotiate", "proxy.example", Some(("user", &secret))).is_ok());
         }
     }
 }

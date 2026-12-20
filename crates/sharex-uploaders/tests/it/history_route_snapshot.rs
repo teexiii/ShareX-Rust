@@ -52,13 +52,6 @@ fn serve_once() -> (String, Arc<Mutex<String>>, TcpListener) {
 struct Picker(Option<String>);
 
 impl Interaction for Picker {
-    fn input_box(&self, _: &str, d: &str) -> Option<String> {
-        Some(d.into())
-    }
-    fn select(&self, v: &[String]) -> Option<String> {
-        v.first().cloned()
-    }
-    fn output_box(&self, _: &str, _: &str) {}
     fn pick_instance(&self, _: &InstancePickerPrompt) -> Option<String> {
         self.0.clone()
     }
@@ -157,6 +150,7 @@ fn a_normal_route_keeps_its_tags() {
 
 #[test]
 fn a_cancelled_picker_sends_nothing_and_reports_no_destination() {
+    sharex_l10n::set_language("en");
     let (endpoint, recorded, listener) = serve_once();
     listener.set_nonblocking(true).unwrap();
     let store = MemorySecretStore::new();

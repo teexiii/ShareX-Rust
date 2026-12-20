@@ -15,7 +15,7 @@ image.workspace = true
 gif = { version = "0.14", default-features = false, features = ["std"] }
 # GIF frame cache (#719): fast block compression of frame deltas. Pure Rust; block API only,
 # with bounds-checked decoding of the cache file.
-lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
 anyhow.workspace = true
 log.workspace = true
 uuid.workspace = true
@@ -25,7 +25,7 @@ uuid.workspace = true
 flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Foundation",
     "Graphics",
     "Graphics_Capture",
@@ -56,7 +56,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "0.62"
+windows-core = "0.101"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

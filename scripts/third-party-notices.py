@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Writes packaging/ThirdPartyNotices.txt, the licences and notices of everything the ShareX packages contain (#1354).
+"""Writes ThirdPartyNotices.txt, the licences and notices of everything the ShareX packages contain (#1354).
 
-    python3 scripts/third-party-notices.py           write the file
-    python3 scripts/third-party-notices.py --check   exit 1 when the committed file is stale (CI)
+    python3 scripts/third-party-notices.py --output <file>   write the file (the packaging scripts do this)
+    python3 scripts/third-party-notices.py --check           exit 1 when it cannot be written (CI)
+
+The file is not committed: each packaging script writes it from the Cargo.lock it packages, so a crate update needs no
+second commit. `--check` runs in CI so that a crate the script cannot cover (a notice file in a subfolder not listed in
+NESTED, or no licence file and no template) stops the pull request that brings it, not the release.
 
 The crates come from `cargo metadata --locked`: every normal dependency of the shipped executables on every release
 target. Their licence files are read from Cargo's source folder. What is not a crate is listed in OTHER below, and the
@@ -17,11 +21,10 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-OUTPUT = REPO / "packaging" / "ThirdPartyNotices.txt"
 TEMPLATES = REPO / "packaging" / "licenses"
 
 # The executables and targets of .github/workflows/build.yml.
-BINARIES = ("sharex", "sharex-trigger", "sharex-native-messaging-host")
+BINARIES = ("sharex", "sharex-trigger", "sharex-native-messaging-host", "sharex-launcher")
 TARGETS = (
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
@@ -55,6 +58,8 @@ NESTED = {
     ("markup5ever_rcdom", "html5lib-tests/LICENSE"): False,
     ("markup5ever_rcdom", "html5lib-tests/lint_lib/_vendor/funcparserlib/LICENSE"): False,
     ("markup5ever_rcdom", "xml5lib-tests/LICENSE"): False,
+    ("nsh-base", "fonts/katex.LICENSE.txt"): False,  # the `math` feature is off
+    ("nsh-base", "src/emoji_picker/emoji.LICENSE.txt"): False,  # the `emoji-picker` feature is off
     ("petgraph", "assets/images/LICENSE.md"): False,
     ("regex-syntax", "src/unicode_tables/LICENSE-UNICODE"): True,
     ("ring", "src/polyfill/once_cell/LICENSE-APACHE"): True,
@@ -85,22 +90,12 @@ OTHER = (
     (
         "PaddleOCR models (Models/)",
         "The OCR models PP-OCRv6_small_det and PP-OCRv6_small_rec, https://github.com/PaddlePaddle/PaddleOCR",
-        "legacy/Licenses/PaddleOCR_license.txt",
-    ),
-    (
-        "Inter font",
-        "Built into ShareX, with ShareXPasswordMask, a small font made from it.",
-        "crates/sharex-ui/assets/fonts/Inter-LICENSE.txt",
+        "packaging/licenses/PaddleOCR.txt",
     ),
     (
         "Skia",
         "ShareX's path scan converters, hairlines, strokes and some effects are ported from Skia, https://skia.org",
         "packaging/licenses/Skia.txt",
-    ),
-    (
-        "Avalonia",
-        "The editors' menu keyboard handling is ported from Avalonia, https://avaloniaui.net",
-        "legacy/Licenses/Avalonia_license.txt",
     ),
     (
         ".NET Windows Forms cursors",
@@ -252,17 +247,17 @@ def generate():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="fail when the committed file is stale, write nothing")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--output", type=Path, help="the file to write")
+    action.add_argument("--check", action="store_true", help="fail when the notices cannot be written, write nothing")
     arguments = parser.parse_args()
-    notices = generate()
-    if not arguments.check:
-        OUTPUT.write_bytes(notices.encode())
-        print(f"Wrote {OUTPUT.relative_to(REPO)} ({len(notices.encode())} bytes)")
+    notices = generate().encode()
+    if arguments.check:
+        print(f"Third-party notices can be written ({len(notices)} bytes)")
         return
-    committed = OUTPUT.read_bytes().replace(b"\r\n", b"\n") if OUTPUT.exists() else b""
-    if committed != notices.encode():
-        fail(f"{OUTPUT.relative_to(REPO)} is stale: run `python3 scripts/third-party-notices.py` and commit it")
-    print(f"{OUTPUT.relative_to(REPO)} is current")
+    arguments.output.parent.mkdir(parents=True, exist_ok=True)
+    arguments.output.write_bytes(notices)
+    print(f"Wrote {arguments.output} ({len(notices)} bytes)")
 
 
 if __name__ == "__main__":

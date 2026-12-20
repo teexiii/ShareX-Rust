@@ -1,0 +1,59 @@
+# Cargo updates, held back until a release is 7 days old, so a compromised version has time to be found and yanked
+# before it reaches the lockfile.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    labels:
+      - dependencies
+      - ci:full
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      # One PR for every semver-compatible update; a major version gets a PR of its own.
+      cargo:
+        update-types:
+          - minor
+          - patch
+    ignore:
+      # ureq 3 always tunnels through an http proxy with CONNECT, also to plain http targets, which a default squid
+      # refuses, so uploads stay on ureq 2 (docs/rust/DEPENDENCIES.md, `socks`).
+      - dependency-name: ureq
+        update-types: ["version-update:semver-major"]
+      # Its Direct2D types have to be the ones the `windows` crate uses, so it moves with `windows`, by hand.
+      - dependency-name: windows-numerics
+        update-types: ["version-update:semver-major"]
+      # Kept at the version `image` builds, so it adds no second copy (docs/rust/DEPENDENCIES.md, `moxcms`). It moves
+      # with `image`, by hand.
+      - dependency-name: moxcms
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Kept at the version NSH, arboard and global-hotkey build, so it adds no second copy (docs/rust/DEPENDENCIES.md,
+      # `x11rb`). It moves with them, by hand.
+      - dependency-name: x11rb
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Kept at the version NSH builds, so it adds no second copy of resvg, usvg and their font stack. It
+      # moves with NSH, by hand.
+      - dependency-name: resvg
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  # The workflows pin every action by commit, which only moves when something moves it: one PR a month for all of them.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    labels:
+      - dependencies
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns:
+          - "*"

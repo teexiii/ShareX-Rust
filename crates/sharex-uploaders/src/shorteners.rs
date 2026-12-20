@@ -8,7 +8,6 @@ use crate::result::UploadResult;
 use crate::services::invalid_config;
 use crate::url;
 use serde::{Deserialize, Serialize};
-use sharex_l10n::{tr, uploaders as s};
 
 pub const BITLY_AUTHORIZE_URL: &str = "https://bitly.com/oauth/authorize";
 pub const BITLY_API_BASE: &str = "https://api-ssl.bitly.com";
@@ -46,14 +45,13 @@ pub fn bitly_exchange_code_at(
         ("code".to_string(), code.to_string()),
         ("redirect_uri".to_string(), redirect_uri.to_string()),
     ];
-    let body = url::query_string(&args, false).into_bytes();
     let Some(resp) = http::request(
         job,
         errors,
         Method::Post,
         token_url,
         &[],
-        Body::Bytes(body, Some("application/x-www-form-urlencoded".into())),
+        Body::form(&args),
     ) else {
         return false;
     };
@@ -105,7 +103,7 @@ pub fn bitly_shorten_at(
         return result;
     }
     let Some(bearer) = auth.and_then(OAuth2Info::bearer_header) else {
-        result.errors.push(tr(s::UploaderErrors_Service_login_is_required).replace("{0}", "bit.ly"));
+        result.errors.push(crate::services::login_required("bit.ly"));
         return result;
     };
 
@@ -118,7 +116,7 @@ pub fn bitly_shorten_at(
         Method::Post,
         &endpoint,
         &[bearer],
-        Body::Bytes(body, Some("application/json".into())),
+        Body::json(body),
     ) {
         result.set_response(&resp);
         if resp.is_success()
@@ -192,7 +190,7 @@ pub fn firebase_shorten_at(job: &Job, config: &UploadersConfig, long_url: &str, 
         Method::Post,
         &req_url,
         &[],
-        Body::Bytes(body, Some("application/json".into())),
+        Body::json(body),
     ) {
         result.set_response(&resp);
         if resp.is_success()

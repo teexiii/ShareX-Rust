@@ -1,0 +1,249 @@
+//! ShareX Uploaders & Custom Uploader (`.sxcu`) UI backed by `sharex-uploaders`.
+
+use nsh_core::prelude::*;
+use sharex_core::{AfterUploadTasks, settings::TaskSettings};
+use sharex_uploaders::{
+    DataKind, Destinations, Job, NoInteraction, UploadResult,
+    config::UploadersConfig,
+};
+use std::sync::Arc;
+
+use crate::{capture_service, store::AppStore};
+
+/// Routes and executes an upload through `FileTypeRoutes.json` (`DestinationInstance`s + sealed secrets),
+/// respecting task-level route overrides and uploader filters and falling back cleanly to `Destinations`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_routed(
+    job: &Job,
+    cfg: &UploadersConfig,
+    dests: &Destinations,
+    task: Option<&TaskSettings>,
+    kind: DataKind,
+    data: Arc<[u8]>,
+    file_name: &str,
+    interaction: &Arc<dyn sharex_uploaders::Interaction>,
+) -> UploadResult {
+    let routes = crate::store_settings::open_route_store().snapshot();
+    let secrets = crate::store_settings::secret_store();
+    let overrides = task.map(|t| t.route_overrides.as_slice()).unwrap_or(&[]);
+    let filters = task
+        .and_then(|t| t.upload_settings.as_ref())
+        .map(|u| u.uploader_filters.as_slice())
+        .unwrap_or(&[]);
+    sharex_uploaders::routes::upload_routed_for_task_with_secrets(
+        job,
+        cfg,
+        dests,
+        &routes,
+        secrets.as_deref(),
+        overrides,
+        filters,
+        None,
+        kind,
+        data,
+        file_name,
+        interaction,
+    )
+    .result
+}
+
+#[cfg(test)]
+const SAMPLE_SXCU: &str = r#"{
+  "Version": "18.0.0",
+  "Name": "Example Uploader",
+  "DestinationType": "ImageUploader",
+  "RequestMethod": "POST",
+  "RequestURL": "https://example.com/upload",
+  "Body": "MultipartFormData",
+  "FileFormName": "file",
+  "URL": "{json:url}"
+}"#;
+
+/// Loads `UploadersConfig.json` from ShareX Canary's data directory.
+pub fn load_uploaders_config() -> UploadersConfig {
+    let dir = capture_service::history_db_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    sharex_core::settings::load(&dir.join("UploadersConfig.json"), None)
+}
+
+/// Saves `UploadersConfig.json` to ShareX Canary's data directory.
+pub fn save_uploaders_config(cfg: &UploadersConfig) {
+    if crate::store_settings::headless() {
+        return;
+    }
+    if let Some(dir) = capture_service::history_db_path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = sharex_core::settings::save(cfg, &dir.join("UploadersConfig.json"), None);
+    }
+}
+
+fn current_destinations(store: AppStore) -> Destinations {
+    let image = store.image_dest.get_untracked();
+    let text = store.text_dest.get_untracked();
+    let file = store.file_dest.get_untracked();
+    let url_shortener = store.shortener_dest.get_untracked();
+    Destinations {
+        image,
+        image_file: file.clone(),
+        text,
+        text_file: file.clone(),
+        file,
+        url_shortener,
+    }
+}
+
+fn apply_upload_result(store: AppStore, label: &str, result: UploadResult) {
+    if !result.errors.is_empty() {
+        let msg = result.errors.join("; ");
+        store.status_line.set(format!("{label} failed: {msg}"));
+        return;
+    }
+    let url = if !result.shortened_url.is_empty() {
+        result.shortened_url.clone()
+    } else {
+        result.url.clone()
+    };
+    if url.is_empty() {
+        store.status_line.set(format!("{label} completed (no URL returned)."));
+        return;
+    }
+    if store
+        .after_upload
+        .get_untracked()
+        .contains(AfterUploadTasks::CopyURLToClipboard)
+        && !crate::store_settings::headless()
+        && let Ok(mut cb) = arboard::Clipboard::new()
+    {
+        let _ = cb.set_text(url.clone());
+    }
+    store.status_line.set(format!("{label}: {url}"));
+}
+
+/// Uploads the most recent captured file using the configured image uploader.
+pub fn upload_latest_capture(store: AppStore) {
+    store.active_flyout.set(None);
+    let latest_path = store
+        .entries
+        .with_untracked(|entries| entries.first().and_then(|e| e.path.clone()));
+    let Some(path) = latest_path else {
+        store.status_line.set("No captured file to upload yet.".to_owned());
+        return;
+    };
+    if crate::store_settings::headless() {
+        store.status_line.set(format!(
+            "Queued upload for {path} to {}",
+            store.image_dest.get_untracked()
+        ));
+        return;
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        store.status_line.set(format!("Could not read {path}"));
+        return;
+    };
+    let file_name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.png")
+        .to_owned();
+    let cfg = load_uploaders_config();
+    let dests = current_destinations(store);
+    let job = Job::default();
+    let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(NoInteraction);
+    let result = upload_routed(
+        &job,
+        &cfg,
+        &dests,
+        None,
+        DataKind::Image,
+        Arc::from(bytes),
+        &file_name,
+        &interaction,
+    );
+    apply_upload_result(store, "Image upload", result);
+}
+
+/// Uploads clipboard text using the configured text uploader.
+pub fn upload_clipboard_text(store: AppStore) {
+    store.active_flyout.set(None);
+    if crate::store_settings::headless() {
+        store.status_line.set(format!(
+            "Clipboard text upload target: {}",
+            store.text_dest.get_untracked()
+        ));
+        return;
+    }
+    let text = arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_text().ok())
+        .unwrap_or_default();
+    if text.trim().is_empty() {
+        store.status_line.set("Clipboard has no text to upload.".to_owned());
+        return;
+    }
+    let cfg = load_uploaders_config();
+    let dests = current_destinations(store);
+    let job = Job::default();
+    let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(NoInteraction);
+    let bytes: Arc<[u8]> = Arc::from(text.as_bytes().to_vec());
+    let result = upload_routed(
+        &job,
+        &cfg,
+        &dests,
+        None,
+        DataKind::Text,
+        bytes,
+        "clipboard.txt",
+        &interaction,
+    );
+    apply_upload_result(store, "Text upload", result);
+}
+
+/// Shortens a URL from the clipboard using the configured URL shortener.
+pub fn shorten_clipboard_url(store: AppStore) {
+    store.active_flyout.set(None);
+    if crate::store_settings::headless() {
+        store.status_line.set(format!(
+            "URL shortener target: {}",
+            store.shortener_dest.get_untracked()
+        ));
+        return;
+    }
+    let url = arboard::Clipboard::new()
+        .ok()
+        .and_then(|mut cb| cb.get_text().ok())
+        .unwrap_or_default();
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        store
+            .status_line
+            .set("Clipboard does not contain an http(s) URL to shorten.".to_owned());
+        return;
+    }
+    let cfg = load_uploaders_config();
+    let dests = current_destinations(store);
+    let job = Job::default();
+    let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(NoInteraction);
+    let result = sharex_uploaders::shorten_url(&job, &cfg, &dests, url, &interaction);
+    apply_upload_result(store, "URL shortened", result);
+}
+
+/// Custom Uploader settings view (`MainView::CustomUploaderSettings`).
+pub(crate) fn custom_uploader_settings_view(store: AppStore) -> impl IntoElement {
+    crate::custom_uploader_settings::custom_uploader_settings_view(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use sharex_uploaders::CustomUploaderItem;
+
+    use super::*;
+
+    #[test]
+    fn sample_sxcu_parses_cleanly() {
+        let item = CustomUploaderItem::from_json(SAMPLE_SXCU).expect("sample sxcu parses");
+        assert_eq!(item.name, "Example Uploader");
+        assert_eq!(item.request_url, "https://example.com/upload");
+    }
+}

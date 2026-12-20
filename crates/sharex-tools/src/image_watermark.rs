@@ -23,10 +23,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
-use sharex_imaging::effects::skia::text_path;
+use sharex_imaging::effects::skia::{from_pixmap, text_path, to_pixmap};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-use crate::image_resizer::{self, ImageResizeOutputFormat};
+use crate::image_resizer::{self, round_to_even, ImageResizeOutputFormat};
 
 /// The output formats legacy offers (`ImageWatermarkOutputFormat`): the image resizer's PNG and JPEG, with
 /// the same encoding.
@@ -403,53 +403,20 @@ fn resize_nearest(source: &RgbaImage, width: u32, height: u32) -> RgbaImage {
     from_pixmap(&output)
 }
 
-/// A premultiplied copy for drawing with tiny-skia.
-fn to_pixmap(image: &RgbaImage) -> Pixmap {
-    let mut pixmap = Pixmap::new(image.width().max(1), image.height().max(1)).expect("a non-empty size");
-    for (destination, source) in pixmap.pixels_mut().iter_mut().zip(image.pixels()) {
-        let Rgba([red, green, blue, alpha]) = *source;
-        *destination = tiny_skia::ColorU8::from_rgba(red, green, blue, alpha).premultiply();
-    }
-    pixmap
-}
 
-/// A straight-alpha copy of a tiny-skia pixmap.
-fn from_pixmap(pixmap: &Pixmap) -> RgbaImage {
-    let mut image = RgbaImage::new(pixmap.width(), pixmap.height());
-    for (destination, source) in image.pixels_mut().zip(pixmap.pixels()) {
-        let color = source.demultiply();
-        *destination = Rgba([color.red(), color.green(), color.blue(), color.alpha()]);
-    }
-    image
-}
-
-/// C#'s `Math.Round(double)`: round to the nearest integer, halves to the nearest even integer.
-fn round_to_even(value: f64) -> i64 {
-    value.round_ties_even() as i64
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{solid, temp_folder};
     use std::fs;
 
     const RED: Rgba<u8> = Rgba([255, 0, 0, 255]);
     const BLUE: Rgba<u8> = Rgba([0, 0, 255, 255]);
     const WHITE: Rgba<u8> = Rgba([255, 255, 255, 255]);
 
-    fn solid(width: u32, height: u32, color: Rgba<u8>) -> RgbaImage {
-        RgbaImage::from_pixel(width, height, color)
-    }
-
     fn image_options(position: ImageWatermarkPosition, margin: i32, opacity: i32, scale: i32) -> ImageWatermarkOptions {
         ImageWatermarkOptions { watermark_type: ImageWatermarkType::Image, position, margin, opacity, image_scale: scale, ..Default::default() }
-    }
-
-    fn temp_folder(name: &str) -> PathBuf {
-        let folder = std::env::temp_dir().join(format!("sharex-tools-image-watermark-test-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        folder
     }
 
     #[test]
@@ -583,13 +550,13 @@ mod tests {
         assert!(reds > 50, "{reds} red pixels");
 
         // Two lines are taller than one, and "\r\n" counts as one line break.
-        let two = create_text_watermark(&ImageWatermarkOptions { text: "Share\r\nX".into(), ..options.clone() }).unwrap();
+        let two = create_text_watermark(&ImageWatermarkOptions { text: "Share\r\nX".into(), ..options }).unwrap();
         assert!(two.height() > watermark.height());
     }
 
     #[test]
     fn can_apply_needs_images_a_watermark_a_folder_and_a_name() {
-        let folder = temp_folder("can-apply");
+        let folder = temp_folder("image-watermark", "can-apply");
         let text = ImageWatermarkOptions { text: "x".into(), ..Default::default() };
         assert!(can_apply(true, &text, Path::new(""), &folder, "$filename"));
         assert!(!can_apply(false, &text, Path::new(""), &folder, "$filename"));
@@ -606,7 +573,7 @@ mod tests {
 
     #[test]
     fn watermark_images_writes_each_loadable_image() {
-        let folder = temp_folder("batch");
+        let folder = temp_folder("image-watermark", "batch");
         solid(60, 40, BLUE).save(folder.join("one.png")).unwrap();
         solid(30, 30, BLUE).save(folder.join("two.png")).unwrap();
         fs::write(folder.join("broken.png"), b"not an image").unwrap();
@@ -640,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_preview_caps_the_size_and_reports_the_source_size() {
-        let folder = temp_folder("preview");
+        let folder = temp_folder("image-watermark", "preview");
         solid(3200, 100, BLUE).save(folder.join("wide.png")).unwrap();
         let options = ImageWatermarkOptions { text: "x".into(), ..Default::default() };
         let preview =

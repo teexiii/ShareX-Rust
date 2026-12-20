@@ -97,7 +97,7 @@ fn pastebin_expiration_code(exp: PastebinExpiration) -> &'static str {
 /// Uploads text to Pastebin (`Pastebin.UploadTextCoreAsync`). Pastebin's own text format wins; the task's is used
 /// only when that is empty (`PastebinTextUploaderService.CreateUploader`).
 pub fn pastebin(job: &Job, config: &UploadersConfig, text: &str) -> UploadResult {
-    let api_key = option_env!("SHAREX_PASTEBIN_KEY").unwrap_or("");
+    let api_key = crate::api_keys::PASTEBIN_KEY;
     pastebin_to(job, config, api_key, text, PASTEBIN_POST_URL, PASTEBIN_RAW_BASE)
 }
 
@@ -542,7 +542,7 @@ pub fn paste_ee_upload_at(job: &Job, config: &UploadersConfig, text: &str, endpo
     let api_key = if !config.paste_ee_user_key.trim().is_empty() {
         config.paste_ee_user_key.trim()
     } else {
-        option_env!("SHAREX_PASTE_EE_KEY").unwrap_or("")
+        crate::api_keys::PASTE_EE_KEY
     };
     if api_key.is_empty() {
         result.errors.push(tr(s::Common_API_key_is_missing).to_string());
@@ -570,7 +570,7 @@ pub fn paste_ee_upload_at(job: &Job, config: &UploadersConfig, text: &str, endpo
         Method::Post,
         endpoint,
         &headers,
-        Body::Bytes(payload, Some("application/json".into())),
+        Body::json(payload),
     ) else {
         return result;
     };
@@ -702,15 +702,11 @@ pub fn pastie_upload_at(job: &Job, config: &UploadersConfig, text: &str, endpoin
     if text.is_empty() {
         return result;
     }
-    let body_str = url::query_string(
-        &[
-            ("paste[body]".into(), text.to_string()),
-            ("paste[restricted]".into(), if config.pastie_is_public { "0" } else { "1" }.into()),
-            ("paste[authorization]".into(), "burger".into()),
-        ],
-        false,
-    );
-    let body = Body::Bytes(body_str.into_bytes(), Some("application/x-www-form-urlencoded".into()));
+    let body = Body::form(&[
+        ("paste[body]".into(), text.to_string()),
+        ("paste[restricted]".into(), if config.pastie_is_public { "0" } else { "1" }.into()),
+        ("paste[authorization]".into(), "burger".into()),
+    ]);
     let Some(resp) = http::request(job, &mut result.errors, Method::Post, endpoint, &[], body) else {
         return result;
     };
@@ -813,7 +809,7 @@ pub fn private_bin_upload_at(job: &Job, settings: &PrivateBinSettings, text: &st
         Method::Post,
         base_url,
         &headers,
-        Body::Bytes(payload, Some("application/json".into())),
+        Body::json(payload),
     ) else {
         return result;
     };
