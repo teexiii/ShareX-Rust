@@ -5,6 +5,8 @@
 //! `sharex-background-remover`, `sharex-image-effects`, `sharex-imaging`, `sharex-record`,
 //! `sharex-uploaders`).
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use nsh_base::{button, input, switch};
 use nsh_core::{
     desktop::{WindowAttributes, WindowPosition},
     element::{AnyElement, ImageSrc, desktop::window as app_window},
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    file_dialog::FileFilter,
     geometry::{bounds, point, px, size},
     prelude::*,
 };
@@ -47,7 +49,9 @@ pub struct ToolHub {
     pub clipboard_viewer_rev: Signal<u64>,
     pub image_effects_open: Signal<bool>,
     pub image_effects_rev: Signal<u64>,
+    pub image_effects_presets_rev: Signal<u64>,
     pub image_effects_initial_image: Signal<Option<Arc<RgbaImage>>>,
+    pub image_effects_browser_open: Signal<bool>,
     pub image_effects_packager_open: Signal<bool>,
     pub image_effects_packager_preset: Signal<Option<sharex_core::image_effects::ImageEffectPreset>>,
     // Slice 1b: batch image tools, metadata, and image viewer
@@ -106,6 +110,12 @@ pub struct ToolHub {
     pub video_player_initial_file: Signal<Option<PathBuf>>,
     pub video_thumbnailer_open: Signal<bool>,
     pub video_thumbnailer_rev: Signal<u64>,
+    pub video_editor_open: Signal<bool>,
+    /// The files to put on the Video editor's timeline, taken by its window.
+    pub video_editor_files: Signal<Vec<PathBuf>>,
+    pub audio_editor_open: Signal<bool>,
+    /// The file for the Audio editor, taken by its window.
+    pub audio_editor_files: Signal<Vec<PathBuf>>,
     pub video_trimmer_open: Signal<bool>,
     pub video_trimmer_rev: Signal<u64>,
     pub video_trimmer_initial_file: Signal<Option<PathBuf>>,
@@ -149,7 +159,9 @@ impl ToolHub {
             clipboard_viewer_rev: signal(0),
             image_effects_open: signal(false),
             image_effects_rev: signal(0),
+            image_effects_presets_rev: signal(0),
             image_effects_initial_image: signal(None),
+            image_effects_browser_open: signal(false),
             image_effects_packager_open: signal(false),
             image_effects_packager_preset: signal(None),
             image_resizer_open: signal(false),
@@ -205,6 +217,10 @@ impl ToolHub {
             video_player_initial_file: signal(None),
             video_thumbnailer_open: signal(false),
             video_thumbnailer_rev: signal(0),
+            video_editor_open: signal(false),
+            video_editor_files: signal(Vec::new()),
+            audio_editor_open: signal(false),
+            audio_editor_files: signal(Vec::new()),
             video_trimmer_open: signal(false),
             video_trimmer_rev: signal(0),
             video_trimmer_initial_file: signal(None),
@@ -374,6 +390,14 @@ impl ToolHub {
                 self.video_thumbnailer_open.set(true);
                 true
             }
+            ActiveTool::VideoEditor => {
+                self.video_editor_open.set(true);
+                true
+            }
+            ActiveTool::AudioEditor => {
+                self.audio_editor_open.set(true);
+                true
+            }
             ActiveTool::VideoTrimmer => {
                 self.video_trimmer_rev.update(|n| *n += 1);
                 self.video_trimmer_open.set(true);
@@ -414,47 +438,79 @@ impl ToolHub {
     }
 }
 
-/// Mounts every dedicated NSH tool window under `App`.
+/// Mounts a secondary window lazily on the first time `should_mount` becomes `true`, then keeps it
+/// mounted so window-local signals and history persist across close/reopen while avoiding eager
+/// signal/closure setup during cold startup.
+pub(crate) fn lazy_window<E: IntoElement + 'static>(
+    should_mount: impl Fn() -> bool + 'static,
+    builder: impl Fn() -> E + 'static,
+) -> impl IntoElement {
+    let mounted = signal(false);
+    when(
+        move || {
+            if !mounted.get_untracked() && should_mount() {
+                mounted.set(true);
+            }
+            mounted.get()
+        },
+        builder,
+    )
+}
+
+/// Mounts every dedicated NSH tool window lazily under `App`.
 pub(crate) fn all_tool_windows(store: AppStore) -> impl IntoElement {
+    let t = store.tools;
     view()
-        .child(crate::tool_color_picker::color_picker_window(store))
-        .child(crate::tool_qr_code::qr_code_window(store))
-        .child(crate::tool_hash_checker::hash_checker_window(store))
-        .child(crate::tool_ocr::ocr_window(store))
-        .child(crate::tool_background_remover::background_remover_window(store))
-        .child(crate::tool_clipboard_viewer::clipboard_viewer_window(store))
-        .child(crate::tool_image_effects::image_effects_window(store))
-        .child(crate::tool_image_effects::image_effects_packager_window(store))
-        .child(crate::tool_image_batch::image_resizer_window(store))
-        .child(crate::tool_image_batch::image_converter_window(store))
-        .child(crate::tool_image_batch::image_thumbnailer_window(store))
-        .child(crate::tool_image_batch::image_watermark_window(store))
-        .child(crate::tool_image_compose::image_combiner_window(store))
-        .child(crate::tool_image_compose::image_splitter_window(store))
-        .child(crate::tool_image_compose::image_comparer_window(store))
-        .child(crate::tool_image_compose::icon_converter_window(store))
-        .child(crate::tool_metadata_viewer::metadata_window(store))
-        .child(crate::tool_metadata_viewer::image_viewer_window(store))
-        .child(crate::tool_system_tools::directory_indexer_window(store))
-        .child(crate::tool_system_tools::inspect_window(store))
-        .child(crate::tool_system_tools::monitor_test_window(store))
-        .child(crate::tool_system_tools::display_diagnostics_window(store))
-        .child(crate::tool_system_tools::borderless_window_window(store))
-        .child(crate::tool_network_analyze::network_monitor_window(store))
-        .child(crate::tool_network_analyze::analyze_image_window(store))
-        .child(crate::tool_network_analyze::analyze_image_options_window(store))
-        .child(crate::tool_video_gif::animated_gif_maker_window(store))
-        .child(crate::tool_video_gif::animated_gif_trimmer_window(store))
-        .child(crate::tool_video_tools::video_converter_window(store))
-        .child(crate::tool_video_tools::video_player_window(store))
-        .child(crate::tool_video_tools::video_thumbnailer_window(store))
-        .child(crate::tool_video_tools::video_trimmer_window(store))
-        .child(crate::tool_screen_tools::auto_capture_window(store))
-        .child(crate::tool_screen_tools::scrolling_capture_window(store))
-        .child(crate::tool_screen_tools::ruler_window(store))
-        .child(crate::tool_screen_tools::mouse_highlighter_settings_window(store))
-        .child(crate::tool_screen_tools::screen_color_picker_window(store))
-        .child(crate::tool_remote_browser::remote_storage_browser_window(store))
+        .child(lazy_window(move || t.color_picker_open.get(), move || crate::tool_color_picker::color_picker_window(store)))
+        .child(lazy_window(move || t.qr_code_open.get(), move || crate::tool_qr_code::qr_code_window(store)))
+        .child(lazy_window(move || t.hash_checker_open.get(), move || crate::tool_hash_checker::hash_checker_window(store)))
+        .child(lazy_window(move || t.ocr_open.get(), move || crate::tool_ocr::ocr_window(store)))
+        .child(lazy_window(move || t.bg_remover_open.get(), move || crate::tool_background_remover::background_remover_window(store)))
+        .child(lazy_window(move || t.clipboard_viewer_open.get(), move || crate::tool_clipboard_viewer::clipboard_viewer_window(store)))
+        .child(lazy_window(move || t.image_effects_open.get(), move || crate::tool_image_effects::image_effects_window(store)))
+        .child(lazy_window(move || t.image_effects_browser_open.get(), move || crate::image_effects_browser::image_effects_browser_window(store)))
+        .child(lazy_window(move || t.image_effects_packager_open.get(), move || crate::tool_image_effects::image_effects_packager_window(store)))
+        .child(lazy_window(move || t.image_resizer_open.get(), move || crate::tool_image_batch::image_resizer_window(store)))
+        .child(lazy_window(move || t.image_converter_open.get(), move || crate::tool_image_batch::image_converter_window(store)))
+        .child(lazy_window(move || t.image_thumbnailer_open.get(), move || crate::tool_image_batch::image_thumbnailer_window(store)))
+        .child(lazy_window(move || t.image_watermark_open.get(), move || crate::tool_image_batch::image_watermark_window(store)))
+        .child(lazy_window(move || t.image_combiner_open.get(), move || crate::tool_image_compose::image_combiner_window(store)))
+        .child(lazy_window(move || t.image_splitter_open.get(), move || crate::tool_image_compose::image_splitter_window(store)))
+        .child(lazy_window(move || t.image_comparer_open.get(), move || crate::tool_image_compose::image_comparer_window(store)))
+        .child(lazy_window(move || t.icon_converter_open.get(), move || crate::tool_image_compose::icon_converter_window(store)))
+        .child(lazy_window(move || t.metadata_open.get(), move || crate::tool_metadata_viewer::metadata_window(store)))
+        .child(lazy_window(move || t.image_viewer_open.get(), move || crate::tool_metadata_viewer::image_viewer_window(store)))
+        .child(lazy_window(move || t.directory_indexer_open.get(), move || crate::tool_system_tools::directory_indexer_window(store)))
+        .child(lazy_window(move || t.inspect_window_open.get(), move || crate::tool_system_tools::inspect_window(store)))
+        .child(lazy_window(move || t.monitor_test_open.get(), move || crate::tool_system_tools::monitor_test_window(store)))
+        .child(lazy_window(move || t.display_diagnostics_open.get(), move || crate::tool_system_tools::display_diagnostics_window(store)))
+        .child(lazy_window(move || t.borderless_window_open.get(), move || crate::tool_system_tools::borderless_window_window(store)))
+        .child(lazy_window(move || t.network_monitor_open.get(), move || crate::tool_network_analyze::network_monitor_window(store)))
+        .child(lazy_window(move || t.analyze_image_open.get(), move || crate::tool_network_analyze::analyze_image_window(store)))
+        .child(lazy_window(move || t.analyze_image_options_open.get(), move || crate::tool_network_analyze::analyze_image_options_window(store)))
+        .child(lazy_window(move || t.gif_maker_open.get(), move || crate::tool_video_gif::animated_gif_maker_window(store)))
+        .child(lazy_window(move || t.gif_trimmer_open.get(), move || crate::tool_video_gif::animated_gif_trimmer_window(store)))
+        .child(lazy_window(move || t.video_converter_open.get(), move || crate::tool_video_tools::video_converter_window(store)))
+        .child(lazy_window(move || t.video_player_open.get(), move || crate::tool_video_tools::video_player_window(store)))
+        .child(lazy_window(move || t.video_thumbnailer_open.get(), move || crate::tool_video_tools::video_thumbnailer_window(store)))
+        .child(lazy_window(move || t.video_editor_open.get(), move || crate::video_editor::window(store)))
+        .child(lazy_window(move || t.audio_editor_open.get(), move || crate::audio_editor::window(store)))
+        .child(lazy_window(move || t.video_trimmer_open.get(), move || {
+            sharex_nsh_video_trimmer::video_editor_window(sharex_nsh_video_trimmer::VideoEditorProps {
+                theme: store.theme,
+                open: t.video_trimmer_open,
+                rev: t.video_trimmer_rev,
+                initial_file: t.video_trimmer_initial_file,
+                ffmpeg_path: std::sync::Arc::new(crate::tool_video_tools::resolved_ffmpeg_path),
+                headless: crate::store_settings::headless(),
+            })
+        }))
+        .child(lazy_window(move || t.auto_capture_open.get() || t.auto_capture_autostart.get(), move || crate::tool_screen_tools::auto_capture_window(store)))
+        .child(lazy_window(move || t.scrolling_capture_open.get(), move || crate::tool_screen_tools::scrolling_capture_window(store)))
+        .child(lazy_window(move || t.ruler_open.get(), move || crate::tool_screen_tools::ruler_window(store)))
+        .child(lazy_window(move || t.mouse_highlighter_open.get(), move || crate::tool_screen_tools::mouse_highlighter_settings_window(store)))
+        .child(lazy_window(move || t.screen_color_picker_open.get(), move || crate::tool_screen_tools::screen_color_picker_window(store)))
+        .child(lazy_window(move || t.remote_storage_open.get(), move || crate::tool_remote_browser::remote_storage_browser_window(store)))
 }
 
 /// Helper to create a standard centered NSH tool window.
@@ -766,24 +822,14 @@ pub(crate) fn copy_text_to_clipboard(text_val: String) -> Result<(), String> {
     if headless() {
         return Ok(());
     }
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text_val))
-        .map_err(|e| e.to_string())
+    sharex_core::clipboard::copy_text(&text_val).map_err(|e| e.to_string())
 }
 
 pub(crate) fn copy_image_to_clipboard(img: &RgbaImage) -> Result<(), String> {
     if headless() {
         return Ok(());
     }
-    arboard::Clipboard::new()
-        .and_then(|mut cb| {
-            cb.set_image(arboard::ImageData {
-                width: img.width() as usize,
-                height: img.height() as usize,
-                bytes: img.as_raw().as_slice().into(),
-            })
-        })
-        .map_err(|e| e.to_string())
+    sharex_core::clipboard::copy_image(img).map_err(|e| e.to_string())
 }
 
 pub(crate) fn read_clipboard_text() -> Option<String> {

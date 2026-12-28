@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# Only to ask the loaded ONNX Runtime its version (About); `ort` loads it with the same crate.
+libloading = "0.9"
 ort.workspace = true
 
 [target.'cfg(windows)'.dependencies]

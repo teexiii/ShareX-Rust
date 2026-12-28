@@ -5,11 +5,13 @@
 //! 2. **Routing** — file type routes, custom file types, extension routes, and live test box.
 //! 3. **Custom uploaders** — overview and quick link to the `.sxcu` custom uploader editor.
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use std::path::PathBuf;
 
 use nsh_base::{button, input};
 use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog},
+    file_dialog::FileFilter,
     geometry::px,
     prelude::*,
 };
@@ -34,7 +36,7 @@ use crate::{
     oauth_listener_window::oauth_listener_window,
     settings_task::{format_number, hint_text, text_box},
     store::{AppStore, MainView},
-    store_settings::{LocalSlot, headless, load_uploaders, secret_store},
+    store_settings::{LocalSlot, headless, secret_store},
 };
 
 const WS_TAB_DESTINATIONS: usize = 0;
@@ -44,15 +46,15 @@ const WS_TAB_CUSTOM: usize = 2;
 /// Main Destination settings workspace (`MainView::DestinationSettings`).
 pub(crate) fn destination_settings_view(store: AppStore) -> impl IntoElement {
     let t = store.theme;
-    let routes_ui = RoutesUi::new();
-    let initial_uploaders = load_uploaders();
+    let routes_ui = RoutesUi::new(store);
+    let initial_uploaders = store.destination_uploaders();
     let initial_shorteners = configured_shorteners(&initial_uploaders);
     let initial_selected_shortener = if routes_ui.selected_id.get_untracked().is_none() {
         initial_shorteners.first().copied()
     } else {
         None
     };
-    let legacy_ui = DestUi::new(initial_uploaders);
+    let legacy_ui = DestUi::new(store, initial_uploaders);
 
     let active_tab = signal(WS_TAB_DESTINATIONS);
     let catalog_open = signal(false);
@@ -60,6 +62,11 @@ pub(crate) fn destination_settings_view(store: AppStore) -> impl IntoElement {
     let routes_tab = signal(TAB_INSTANCES);
     let added_shorteners: Signal<Vec<&'static str>> = signal(initial_shorteners);
     let selected_shortener: Signal<Option<&'static str>> = signal(initial_selected_shortener);
+
+    effect(move || {
+        store.routes_rev.get();
+        routes_ui.refresh_table();
+    });
 
     let was_routes_open = LocalSlot::new(false);
     effect(move || {

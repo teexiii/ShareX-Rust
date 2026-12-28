@@ -1,18 +1,36 @@
-//! Video playback for the Video player and the Video trimmer (`ShareX.Tools/Controls/Media/WindowsMediaPlayer.cs`).
+//! What ShareX's media tools have in common, without any window.
 //!
-//! A [`Player`] opens a file, plays and pauses it, seeks, steps a frame, sets the volume and mutes, and hands the newest
-//! decoded frame to whoever draws it ([`Player::take_frame`]). Media Foundation's media engine decodes and plays the
-//! sound on Windows, as ShareX does. On Linux and macOS, where ShareX has no player, the FFmpeg executable ShareX already
-//! needs decodes, and PulseAudio (or PipeWire's PulseAudio server) or an Audio Queue plays the sound.
+//! For the Video and Audio editors: exact [`time`]s, the [`history`] of what is edited, [`project_file`]s, the [`sound`] of
+//! media files, writing a file whole ([`save`]), and the system's sound output ([`AudioOutput`]) with the [`clock`] of what
+//! is heard.
 //!
-//! Every call returns at once; the engine works on a thread of its own, so nothing here blocks the UI.
+//! For the Video player and the Video trimmer (`ShareX.Tools/Controls/Media/WindowsMediaPlayer.cs`): a [`Player`] opens a file,
+//! plays and pauses it, seeks, steps a frame, sets the volume and mutes, and hands the newest decoded frame to whoever draws
+//! it ([`Player::take_frame`]). Media Foundation's media engine decodes and plays the sound on Windows, as ShareX does. On
+//! Linux and macOS, where ShareX has no player, the FFmpeg executable ShareX already needs decodes, and PulseAudio (or
+//! PipeWire's PulseAudio server) or an Audio Queue plays the sound.
+//!
+//! Every call of the player returns at once; the engine works on a thread of its own, so nothing here blocks the UI.
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod clock;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod ffmpeg_info;
+pub mod files;
+pub mod history;
+pub mod project_file;
+pub mod save;
+pub mod sound;
 mod sys;
+pub mod time;
+
+/// Names something in a project (a file, a track, a clip) for the life of the project; never given out twice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Id(pub u64);
 
 /// A decoded video frame: BGRA pixels, top row first, `width * 4` bytes a row.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,5 +140,48 @@ impl Player {
     /// Goes up whenever the status, the position, playing or the frame changes, so a window redraws only then.
     pub fn version(&self) -> u64 {
         self.inner.version()
+    }
+}
+
+/// The system's default sound output, for a caller that makes its own sound: WASAPI on Windows, PulseAudio (or PipeWire's
+/// PulseAudio server) on Linux and an Audio Queue on macOS.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub struct AudioOutput(sys::audio::Output);
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl AudioOutput {
+    /// A stream of interleaved 32-bit float samples, or `None` when there is nothing to play on. `buffer` is how much it
+    /// holds ahead, in seconds. Use it on the thread that opens it.
+    pub fn open(rate: u32, channels: u8, buffer: f64) -> Option<Self> {
+        sys::audio::Output::open(rate, channels, buffer, "ShareX").map(Self)
+    }
+
+    /// Plays `samples`, blocking while the stream is full. False when the stream broke: open another.
+    pub fn write(&mut self, samples: &[f32]) -> bool {
+        self.0.write(samples)
+    }
+
+    /// Seconds between a sample written now and when it is heard.
+    pub fn latency(&mut self) -> f64 {
+        self.0.latency()
+    }
+}
+
+/// No sound output is known for this system.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub struct AudioOutput;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+impl AudioOutput {
+    pub fn open(_rate: u32, _channels: u8, _buffer: f64) -> Option<Self> {
+        None
+    }
+
+    pub fn write(&mut self, _samples: &[f32]) -> bool {
+        false
+    }
+
+    pub fn latency(&mut self) -> f64 {
+        0.0
     }
 }

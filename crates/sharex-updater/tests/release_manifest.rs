@@ -73,20 +73,21 @@ fn write_tar_gz(path: &Path, files: &[(&str, &[u8])]) {
 
 /// The release directory of this test, with one artifact of every kind that the manifest names.
 fn a_release(directory: &Path) {
-    fs::write(directory.join("ShareX-0.3.0-setup-x64.exe"), b"an installer").expect("the installer is written");
+    fs::write(directory.join("ShareX-Canary-0.3.0-windows-x64-setup.exe"), b"an installer").expect("the installer is written");
     write_zip(
-        &directory.join("ShareX-0.3.0-portable-x64.zip"),
+        &directory.join("ShareX-Canary-0.3.0-windows-x64-portable.zip"),
         &[
             ("sharex.exe", b"the app"),
             ("Models/model.onnx", b"a model"),
         ],
     );
     write_tar_gz(
-        &directory.join("ShareX-0.3.0-linux-x64.tar.gz"),
-        &[("ShareX-0.3.0-linux-x64/app/sharex", b"the app of linux")],
+        &directory.join("ShareX-Canary-0.3.0-linux-x64.tar.gz"),
+        &[("ShareX-Canary-0.3.0-linux-x64/app/sharex", b"the app of linux")],
     );
+    fs::write(directory.join("ShareX-Canary-0.3.0-linux-x64.AppImage"), b"an appimage").expect("the appimage is written");
     write_zip(
-        &directory.join("ShareX-0.3.0-macos-arm64.zip"),
+        &directory.join("ShareX-Canary-0.3.0-macos-arm64.zip"),
         &[("ShareX.app/Contents/MacOS/sharex", b"the app of macos")],
     );
 }
@@ -137,7 +138,7 @@ fn the_manifest_of_the_release_workflow_is_read_by_the_updater() {
     assert_eq!(parsed.version, "0.3.0");
     assert_eq!(parsed.seq, 42);
     assert_eq!(parsed.channel, Channel::Stable);
-    assert_eq!(parsed.artifacts.len(), 4);
+    assert_eq!(parsed.artifacts.len(), 5);
 
     let now = Utc.with_ymd_and_hms(2026, 12, 12, 1, 0, 0).single().expect("a time");
     let checked = manifest::parse_at(&bytes, now, "0.3.0").expect("the manifest parses");
@@ -149,6 +150,7 @@ fn the_manifest_of_the_release_workflow_is_read_by_the_updater() {
     let slot = manifest::select_artifact(&checked.manifest, "windows", "x86_64", ArtifactKind::Slot)
         .expect("the windows slot is there");
     assert_eq!(slot.id, "windows-x64-slot");
+    assert_eq!(slot.file, "ShareX-Canary-0.3.0-windows-x64-portable.zip");
     assert_eq!(slot.files.len(), 2);
     assert_eq!(slot.files[0].path, "sharex.exe");
     assert_eq!(slot.files[0].sha256.to_hex(), manifest::Digest::of(b"the app").to_hex());
@@ -158,16 +160,25 @@ fn the_manifest_of_the_release_workflow_is_read_by_the_updater() {
     let linux = manifest::select_artifact(&checked.manifest, "linux", "x86_64", ArtifactKind::Slot)
         .expect("the linux slot is there");
     assert_eq!(linux.id, "linux-x64-slot");
-    assert_eq!(linux.files[0].path, "ShareX-0.3.0-linux-x64/app/sharex");
+    assert_eq!(linux.file, "ShareX-Canary-0.3.0-linux-x64.tar.gz");
+    assert_eq!(linux.files[0].path, "ShareX-Canary-0.3.0-linux-x64/app/sharex");
+
+    let appimage = manifest::select_artifact(&checked.manifest, "linux", "x86_64", ArtifactKind::AppImage)
+        .expect("the linux appimage is there");
+    assert_eq!(appimage.id, "linux-x64-appimage");
+    assert_eq!(appimage.file, "ShareX-Canary-0.3.0-linux-x64.AppImage");
+    assert!(appimage.files.is_empty());
 
     let macos = manifest::select_artifact(&checked.manifest, "macos", "aarch64", ArtifactKind::MacOsApp)
         .expect("the macos app is there");
     assert_eq!(macos.id, "macos-arm64-app");
+    assert_eq!(macos.file, "ShareX-Canary-0.3.0-macos-arm64.zip");
     assert_eq!(macos.files[0].path, "ShareX.app/Contents/MacOS/sharex");
 
     let installer = manifest::select_artifact(&checked.manifest, "windows", "x86_64", ArtifactKind::Installer)
         .expect("the installer is there");
     assert_eq!(installer.id, "windows-x64-setup");
+    assert_eq!(installer.file, "ShareX-Canary-0.3.0-windows-x64-setup.exe");
     assert!(installer.files.is_empty());
 
     // There is no installer of another system in this release, and the updater does not guess one.

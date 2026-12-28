@@ -11,9 +11,9 @@ use std::sync::Arc;
 use crate::{capture_service, store::AppStore};
 
 /// Routes and executes an upload through `FileTypeRoutes.json` (`DestinationInstance`s + sealed secrets),
-/// respecting task-level route overrides and uploader filters and falling back cleanly to `Destinations`.
+/// returning both the upload result and the resolved route destination for task/history host display.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn upload_routed(
+pub(crate) fn upload_routed_with_resolution(
     job: &Job,
     cfg: &UploadersConfig,
     dests: &Destinations,
@@ -22,7 +22,7 @@ pub(crate) fn upload_routed(
     data: Arc<[u8]>,
     file_name: &str,
     interaction: &Arc<dyn sharex_uploaders::Interaction>,
-) -> UploadResult {
+) -> sharex_uploaders::routes::RoutedUpload {
     let routes = crate::store_settings::open_route_store().snapshot();
     let secrets = crate::store_settings::secret_store();
     let overrides = task.map(|t| t.route_overrides.as_slice()).unwrap_or(&[]);
@@ -44,7 +44,22 @@ pub(crate) fn upload_routed(
         file_name,
         interaction,
     )
-    .result
+}
+
+/// Routes and executes an upload through `FileTypeRoutes.json` (`DestinationInstance`s + sealed secrets),
+/// respecting task-level route overrides and uploader filters and falling back cleanly to `Destinations`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_routed(
+    job: &Job,
+    cfg: &UploadersConfig,
+    dests: &Destinations,
+    task: Option<&TaskSettings>,
+    kind: DataKind,
+    data: Arc<[u8]>,
+    file_name: &str,
+    interaction: &Arc<dyn sharex_uploaders::Interaction>,
+) -> UploadResult {
+    upload_routed_with_resolution(job, cfg, dests, task, kind, data, file_name, interaction).result
 }
 
 #[cfg(test)]
@@ -94,10 +109,19 @@ fn current_destinations(store: AppStore) -> Destinations {
     }
 }
 
+/// One short line for the status bar and the notification. A failed request's error is a whole report (headers, response
+/// text, stack trace), which belongs in the log and the task's Show errors window.
+pub(crate) fn upload_error_summary(errors: &[String]) -> String {
+    errors
+        .iter()
+        .find_map(|e| crate::destination_accounts::sanitize_status_text(e))
+        .unwrap_or_else(|| sharex_l10n::tr(sharex_l10n::uploaders::Common_Unknown_error).into())
+}
+
 fn apply_upload_result(store: AppStore, label: &str, result: UploadResult) {
     if !result.errors.is_empty() {
-        let msg = result.errors.join("; ");
-        store.status_line.set(format!("{label} failed: {msg}"));
+        let summary = upload_error_summary(&result.errors);
+        store.status_line.set(format!("{label} failed: {summary}"));
         return;
     }
     let url = if !result.shortened_url.is_empty() {
@@ -114,9 +138,10 @@ fn apply_upload_result(store: AppStore, label: &str, result: UploadResult) {
         .get_untracked()
         .contains(AfterUploadTasks::CopyURLToClipboard)
         && !crate::store_settings::headless()
-        && let Ok(mut cb) = arboard::Clipboard::new()
     {
-        let _ = cb.set_text(url.clone());
+        if let Err(err) = sharex_core::clipboard::copy_text(&url) {
+            log::warn!("failed to copy upload URL to clipboard: {err}");
+        }
     }
     store.status_line.set(format!("{label}: {url}"));
 }
@@ -239,6 +264,34 @@ mod tests {
     use sharex_uploaders::CustomUploaderItem;
 
     use super::*;
+
+    #[test]
+    fn a_failed_manual_upload_shows_the_one_line_reason() {
+        use std::sync::Mutex;
+
+        static SEEN: Mutex<String> = Mutex::new(String::new());
+
+        #[component]
+        fn UploadProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let report = format!(
+                "{}\nResponse status code does not indicate success: 429 (Too Many Requests).\n\nHeaders:\nx-header: value\n",
+                sharex_l10n::tr(sharex_l10n::uploaders::Uploader_Error_message)
+            );
+            let result = UploadResult { errors: vec![report], ..Default::default() };
+            apply_upload_result(store, "Image upload", result);
+            *SEEN.lock().unwrap() = store.status_line.get_untracked();
+            text("upload-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(nsh_engine::Root::of::<UploadProbe>())).unwrap();
+        app.wait_for("upload-probe-ready").unwrap();
+        assert_eq!(
+            *SEEN.lock().unwrap(),
+            "Image upload failed: Response status code does not indicate success: 429 (Too Many Requests)."
+        );
+    }
 
     #[test]
     fn sample_sxcu_parses_cleanly() {

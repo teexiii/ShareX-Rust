@@ -39,7 +39,7 @@ if (-not $Version) {
 $targetTriple = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
 if (-not $PrebuiltDir) {
     Write-Host "Building ShareX $Version for $targetTriple (profile=dist)..."
-    & cargo build --manifest-path $cargoTomlPath --profile dist --target $targetTriple -p sharex -p sharex-launcher -p sharex-trigger -p sharex-native-messaging-host --locked
+    & cargo build --manifest-path $cargoTomlPath --profile dist --target $targetTriple -p sharex -p sharex-launcher -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build failed with exit code $LASTEXITCODE"
     }
@@ -47,19 +47,20 @@ if (-not $PrebuiltDir) {
 }
 
 $resolvedPrebuilt = (Resolve-Path $PrebuiltDir).Path
-foreach ($requiredExe in @("sharex.exe", "sharex-launcher.exe", "sharex-trigger.exe", "sharex-native-messaging-host.exe")) {
+foreach ($requiredExe in @("sharex.exe", "sharex-launcher.exe", "sharex-trigger.exe", "sharexcli.exe", "sharex-native-messaging-host.exe")) {
     $exePath = Join-Path $resolvedPrebuilt $requiredExe
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         throw "Missing prebuilt Windows binary: $exePath"
     }
 }
+# FFmpeg's libraries for the Video editor (sharex-ffmpeg's build script) and
 # ONNX Runtime for OCR and the Background remover, put next to the executables by sharex-onnx's build script and
 # copied below with the other DLLs. Without it the release would start but OCR would report ONNX Runtime missing.
 # Their licences and notices are in Licenses\.
-foreach ($requiredFile in @("onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll", "Licenses\Microsoft.ML.OnnxRuntime.DirectML_license.txt", "Licenses\Microsoft.ML.OnnxRuntime.DirectML_ThirdPartyNotices.txt", "Licenses\Microsoft.AI.DirectML_license.txt", "Licenses\Microsoft.AI.DirectML_ThirdPartyNotices.txt")) {
+foreach ($requiredFile in @("avcodec-63.dll", "avfilter-12.dll", "avformat-63.dll", "avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "Licenses\FFmpeg_license.txt", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll", "Licenses\Microsoft.ML.OnnxRuntime.DirectML_license.txt", "Licenses\Microsoft.ML.OnnxRuntime.DirectML_ThirdPartyNotices.txt", "Licenses\Microsoft.AI.DirectML_license.txt", "Licenses\Microsoft.AI.DirectML_ThirdPartyNotices.txt")) {
     $filePath = Join-Path $resolvedPrebuilt $requiredFile
     if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
-        throw "Missing $filePath (sharex-onnx's build script copies it there; see its build warnings)"
+        throw "Missing $filePath (the build script of sharex-ffmpeg or sharex-onnx copies it there; see their build warnings)"
     }
 }
 # The Independent JPEG Group's acknowledgement for the JPEG writer, written by sharex-tools' build script.
@@ -97,6 +98,7 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 try {
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex.exe") -Destination (Join-Path $stageDir "sharex.exe") -Force
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-trigger.exe") -Destination (Join-Path $stageDir "sharex-trigger.exe") -Force
+    Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharexcli.exe") -Destination (Join-Path $stageDir "sharexcli.exe") -Force
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-native-messaging-host.exe") -Destination (Join-Path $stageDir "sharex-native-messaging-host.exe") -Force
     # FFmpeg for recording and the video tools, put in the prebuilt folder by the release workflow (its licence comes
     # with the Licenses folder). A local package without it records with the FFmpeg the user sets up.
@@ -156,12 +158,12 @@ try {
     New-Item -ItemType Directory -Path $portableStage -Force | Out-Null
     Copy-Item -LiteralPath $stageDir -Destination (Join-Path $portableStage "app") -Recurse -Force
     Copy-Item -LiteralPath (Join-Path $resolvedPrebuilt "sharex-launcher.exe") -Destination (Join-Path $portableStage "sharex.exe") -Force
-    foreach ($file in @("sharex-trigger.exe", "sharex-native-messaging-host.exe", "host-manifest-chrome.json", "host-manifest-firefox.json", "ShareX_File_Icon.ico", "LICENSE.txt")) {
+    foreach ($file in @("sharex-trigger.exe", "sharexcli.exe", "sharex-native-messaging-host.exe", "host-manifest-chrome.json", "host-manifest-firefox.json", "ShareX_File_Icon.ico", "LICENSE.txt")) {
         Copy-Item -LiteralPath (Join-Path $stageDir $file) -Destination (Join-Path $portableStage $file) -Force
     }
     New-Item -ItemType File -Path (Join-Path $portableStage "Portable") -Force | Out-Null
 
-    $portableZip = Join-Path $resolvedOutput "ShareX-$Version-portable-$Arch.zip"
+    $portableZip = Join-Path $resolvedOutput "ShareX-Canary-$Version-windows-$Arch-portable.zip"
     if (Test-Path -LiteralPath $portableZip) {
         Remove-Item -LiteralPath $portableZip -Force
     }
@@ -204,7 +206,7 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC.exe failed with exit code $LASTEXITCODE"
         }
-        Write-Host "Setup exe: $(Join-Path $resolvedOutput "ShareX-$Version-setup-$Arch.exe")"
+        Write-Host "Setup exe: $(Join-Path $resolvedOutput "ShareX-Canary-$Version-windows-$Arch-setup.exe")"
     }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {

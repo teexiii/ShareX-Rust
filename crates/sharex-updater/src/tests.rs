@@ -21,7 +21,7 @@ pub fn manifest_bytes() -> Vec<u8> {
       "kind": "slot",
       "os": "linux",
       "arch": "x64",
-      "file": "ShareX-0.3.0-windows-x64-slot.tar.gz",
+      "file": "ShareX-Canary-0.3.0-windows-x64-slot.tar.gz",
       "size": 1234,
       "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
       "files": [
@@ -34,7 +34,7 @@ pub fn manifest_bytes() -> Vec<u8> {
       "kind": "slot",
       "os": "windows",
       "arch": "x64",
-      "file": "ShareX-0.3.0-linux-x64-slot.zip",
+      "file": "ShareX-Canary-0.3.0-linux-x64-slot.zip",
       "size": 4321,
       "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
       "files": [
@@ -46,7 +46,7 @@ pub fn manifest_bytes() -> Vec<u8> {
       "kind": "installer",
       "os": "windows",
       "arch": "x64",
-      "file": "ShareX-0.3.0-setup-x64.exe",
+      "file": "ShareX-Canary-0.3.0-windows-x64-setup.exe",
       "size": 9999,
       "sha256": "6666666666666666666666666666666666666666666666666666666666666666"
     }

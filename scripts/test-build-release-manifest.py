@@ -121,28 +121,28 @@ class ManifestTest(unittest.TestCase):
 
     def a_release(self):
         """A release directory with one artifact of every kind."""
-        (self.directory / "ShareX-0.3.0-setup-x64.exe").write_bytes(b"an installer")
-        (self.directory / "ShareX-0.3.0-setup-arm64.exe").write_bytes(b"an installer of another system")
+        (self.directory / "ShareX-Canary-0.3.0-windows-x64-setup.exe").write_bytes(b"an installer")
+        (self.directory / "ShareX-Canary-0.3.0-windows-arm64-setup.exe").write_bytes(b"an installer of another system")
         write_zip(
-            self.directory / "ShareX-0.3.0-portable-x64.zip",
+            self.directory / "ShareX-Canary-0.3.0-windows-x64-portable.zip",
             {"sharex.exe": b"the app", "Models/model.onnx": b"a model"},
         )
         write_zip(
-            self.directory / "ShareX-0.3.0-portable-arm64.zip",
+            self.directory / "ShareX-Canary-0.3.0-windows-arm64-portable.zip",
             {"sharex.exe": b"the app of another system"},
         )
         write_tar_gz(
-            self.directory / "ShareX-0.3.0-linux-x64.tar.gz",
-            {"ShareX-0.3.0-linux-x64/app/sharex": b"the app", "ShareX-0.3.0-linux-x64/install.sh": b"#!/bin/sh\n"},
+            self.directory / "ShareX-Canary-0.3.0-linux-x64.tar.gz",
+            {"ShareX-Canary-0.3.0-linux-x64/app/sharex": b"the app", "ShareX-Canary-0.3.0-linux-x64/install.sh": b"#!/bin/sh\n"},
         )
         write_tar_gz(
-            self.directory / "ShareX-0.3.0-linux-arm64.tar.gz",
-            {"ShareX-0.3.0-linux-arm64/app/sharex": b"the app of another system"},
+            self.directory / "ShareX-Canary-0.3.0-linux-arm64.tar.gz",
+            {"ShareX-Canary-0.3.0-linux-arm64/app/sharex": b"the app of another system"},
         )
-        (self.directory / "ShareX-0.3.0-linux-x64.AppImage").write_bytes(b"an appimage")
-        (self.directory / "ShareX-0.3.0-linux-arm64.AppImage").write_bytes(b"an appimage of another system")
+        (self.directory / "ShareX-Canary-0.3.0-linux-x64.AppImage").write_bytes(b"an appimage")
+        (self.directory / "ShareX-Canary-0.3.0-linux-arm64.AppImage").write_bytes(b"an appimage of another system")
         write_zip(
-            self.directory / "ShareX-0.3.0-macos-arm64.zip",
+            self.directory / "ShareX-Canary-0.3.0-macos-arm64.zip",
             {"ShareX.app/Contents/MacOS/sharex": b"the app"},
         )
 
@@ -190,8 +190,8 @@ class ManifestTest(unittest.TestCase):
         self.a_release()
         manifest = self.build()
         artifact = next(a for a in manifest["artifacts"] if a["id"] == "windows-x64-setup")
-        data = (self.directory / "ShareX-0.3.0-setup-x64.exe").read_bytes()
-        self.assertEqual(artifact["file"], "ShareX-0.3.0-setup-x64.exe")
+        data = (self.directory / "ShareX-Canary-0.3.0-windows-x64-setup.exe").read_bytes()
+        self.assertEqual(artifact["file"], "ShareX-Canary-0.3.0-windows-x64-setup.exe")
         self.assertEqual(artifact["size"], len(data))
         self.assertEqual(artifact["sha256"], digest_of(data))
 
@@ -212,7 +212,7 @@ class ManifestTest(unittest.TestCase):
         # folders separated by a slash, the way the zip crate reads the names on every system.
         self.a_release()
         write_zip(
-            self.directory / "ShareX-0.3.0-portable-x64.zip",
+            self.directory / "ShareX-Canary-0.3.0-windows-x64-portable.zip",
             {"sharex.exe": b"the app", "Models\\model.onnx": b"a model"},
         )
         manifest = self.build()
@@ -233,12 +233,12 @@ class ManifestTest(unittest.TestCase):
             artifact["files"],
             [
                 {
-                    "path": "ShareX-0.3.0-linux-x64/app/sharex",
+                    "path": "ShareX-Canary-0.3.0-linux-x64/app/sharex",
                     "sha256": digest_of(b"the app"),
                     "size": len(b"the app"),
                 },
                 {
-                    "path": "ShareX-0.3.0-linux-x64/install.sh",
+                    "path": "ShareX-Canary-0.3.0-linux-x64/install.sh",
                     "sha256": digest_of(b"#!/bin/sh\n"),
                     "size": len(b"#!/bin/sh\n"),
                 },
@@ -286,7 +286,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(manifest["channel"], "prerelease")
 
     def test_a_link_in_an_archive_refuses_the_manifest(self):
-        with zipfile.ZipFile(self.directory / "ShareX-0.3.0-portable-x64.zip", "w") as archive:
+        with zipfile.ZipFile(self.directory / "ShareX-Canary-0.3.0-windows-x64-portable.zip", "w") as archive:
             info = zipfile.ZipInfo("sharex.exe")
             info.create_system = 3
             info.external_attr = 0o120777 << 16
@@ -295,8 +295,8 @@ class ManifestTest(unittest.TestCase):
         self.assertIn("link", message)
 
     def test_a_link_in_a_tarball_refuses_the_manifest(self):
-        with tarfile.open(self.directory / "ShareX-0.3.0-linux-x64.tar.gz", "w:gz") as archive:
-            info = tarfile.TarInfo("ShareX-0.3.0-linux-x64/app/sharex")
+        with tarfile.open(self.directory / "ShareX-Canary-0.3.0-linux-x64.tar.gz", "w:gz") as archive:
+            info = tarfile.TarInfo("ShareX-Canary-0.3.0-linux-x64/app/sharex")
             info.type = tarfile.SYMTYPE
             info.linkname = "somewhere else"
             archive.addfile(info)
@@ -304,9 +304,42 @@ class ManifestTest(unittest.TestCase):
         self.assertIn("link", message)
 
     def test_a_name_that_points_outside_refuses_the_manifest(self):
-        write_zip(self.directory / "ShareX-0.3.0-portable-x64.zip", {"../escape": b"out of the slot"})
+        write_zip(self.directory / "ShareX-Canary-0.3.0-windows-x64-portable.zip", {"../escape": b"out of the slot"})
         message = self.fail_to_build()
         self.assertIn("outside", message)
+
+    def test_a_file_with_the_old_prefix_refuses_the_manifest(self):
+        self.a_release()
+        (self.directory / "ShareX-0.3.0-windows-x64-setup.exe").write_bytes(b"old name")
+        message = self.fail_to_build()
+        self.assertIn("ShareX-0.3.0-windows-x64-setup.exe", message)
+        self.assertIn("ShareX-Canary-*", message)
+
+    def test_an_unrecognized_file_refuses_the_manifest(self):
+        self.a_release()
+        (self.directory / "ShareX-Canary-0.3.0-linux-x64.unknown").write_bytes(b"unexpected")
+        message = self.fail_to_build()
+        self.assertIn("ShareX-Canary-0.3.0-linux-x64.unknown", message)
+
+    def test_an_unrelated_file_refuses_the_manifest(self):
+        self.a_release()
+        (self.directory / "unexpected.bin").write_bytes(b"unexpected")
+        message = self.fail_to_build()
+        self.assertIn("unexpected.bin", message)
+
+    def test_allowed_non_manifest_release_files_are_skipped(self):
+        self.a_release()
+        for name in (
+            "ShareX-Canary-0.3.0-macos-arm64.dmg",
+            "ShareX-Canary-0.3.0-linux-x64.deb",
+            "ShareX-Canary-0.3.0-linux-arm64.deb",
+            "ShareX-Canary-0.3.0-linux-x64.rpm",
+            "ShareX-Canary-0.3.0-linux-arm64.rpm",
+            "RPM-GPG-KEY-ShareX.asc",
+        ):
+            (self.directory / name).write_bytes(b"sidecar")
+        manifest = self.build()
+        self.assertEqual(len(manifest["artifacts"]), 9)
 
     def test_a_release_without_an_artifact_refuses_the_manifest(self):
         message = self.fail_to_build()

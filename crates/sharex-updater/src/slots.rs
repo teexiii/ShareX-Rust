@@ -73,7 +73,7 @@ pub struct PendingSlot {
     pub max_attempts: u32,
     /// What the program of the slot must hash to.
     pub exe_sha256: Digest,
-    /// Relative path of the executable inside the slot (for example `ShareX-0.3.0-linux-x64/app/sharex`).
+    /// Relative path of the executable inside the slot (for example `ShareX-Canary-0.3.0-linux-x64/app/sharex`).
     /// Defaults to `sys::slot_executable_name()` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe_rel_path: Option<String>,
@@ -181,7 +181,7 @@ impl SlotStore {
     }
 
     /// Finds the program of a slot when `exe_rel_path` may not be recorded yet (e.g. a first-run Linux tarball
-    /// unpacked as `<slot>/ShareX-*-linux-*/app/sharex`).
+    /// unpacked as `<slot>/ShareX-Canary-*-linux-*/app/sharex` or older `<slot>/ShareX-*-linux-*/app/sharex`).
     pub fn resolve_executable(&self, slot: Slot, exe_rel_path: Option<&str>) -> Result<PathBuf> {
         if let Some(rel) = exe_rel_path {
             return self.executable_path(slot, Some(rel));
@@ -289,7 +289,7 @@ impl SlotStore {
     }
 
     /// Like [`Self::stage_complete`], recording a relative executable path inside the slot when the payload
-    /// unpacks the binary beneath a subdirectory (such as `ShareX-*-linux-*/app/sharex`).
+    /// unpacks the binary beneath a subdirectory (such as `ShareX-Canary-*-linux-*/app/sharex`).
     pub fn stage_complete_with_path(
         &self,
         state: &mut SlotState,

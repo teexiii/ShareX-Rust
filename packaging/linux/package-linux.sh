@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turns the self-contained Linux tarball created by install-linux.sh --package into .deb, .rpm, and .AppImage.
 #
-#   packaging/linux/package-linux.sh [--stage-only STAGE_DIR] OUTDIR/ShareX-<version>-linux-<arch>.tar.gz OUTDIR
+#   packaging/linux/package-linux.sh [--stage-only STAGE_DIR] OUTDIR/ShareX-Canary-<version>-linux-<arch>.tar.gz OUTDIR
 #
 # Needs nfpm for .deb and .rpm, and appimagetool with a type 2 runtime for .AppImage:
 #   NFPM=nfpm  APPIMAGETOOL=appimagetool  APPIMAGE_RUNTIME=path/to/runtime-<cpu>
@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: package-linux.sh [--stage-only DIR] ShareX-<version>-linux-<arch>.tar.gz OUTDIR"
+      echo "Usage: package-linux.sh [--stage-only DIR] ShareX-Canary-<version>-linux-<arch>.tar.gz OUTDIR"
       exit 0
       ;;
     --)
@@ -32,13 +32,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-tarball="${1:?usage: package-linux.sh [--stage-only DIR] ShareX-<version>-linux-<arch>.tar.gz OUTDIR}"
-out="${2:?usage: package-linux.sh [--stage-only DIR] ShareX-<version>-linux-<arch>.tar.gz OUTDIR}"
+tarball="${1:?usage: package-linux.sh [--stage-only DIR] ShareX-Canary-<version>-linux-<arch>.tar.gz OUTDIR}"
+out="${2:?usage: package-linux.sh [--stage-only DIR] ShareX-Canary-<version>-linux-<arch>.tar.gz OUTDIR}"
 nfpm="${NFPM:-nfpm}"
 appimagetool="${APPIMAGETOOL:-appimagetool}"
 
 name="$(basename "$tarball" .tar.gz)"
-[[ "$name" =~ ^ShareX-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-linux-(x64|arm64)$ ]] || {
+[[ "$name" =~ ^ShareX-Canary-([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)-linux-(x64|arm64)$ ]] || {
   echo "Unexpected package name: $name" >&2
   exit 2
 }
@@ -65,10 +65,11 @@ mkdir -p "$appdir"
 cp -a "$staging/root/usr" "$appdir/usr"
 [ -x "$appdir/usr/lib/sharex/app/ffmpeg" ] || { echo "Missing bundled ffmpeg in tarball for AppImage" >&2; exit 1; }
 [ -f "$appdir/usr/lib/sharex/app/Licenses/FFmpeg_license.txt" ] || { echo "Missing bundled FFmpeg_license.txt in tarball for AppImage" >&2; exit 1; }
-rm -f "$appdir/usr/bin/sharex" "$appdir/usr/bin/sharex-trigger"
+rm -f "$appdir/usr/bin/sharex" "$appdir/usr/bin/sharex-trigger" "$appdir/usr/bin/sharexcli"
 rm -rf "$appdir/usr/lib/mozilla"
 ln -s ../lib/sharex/app/sharex "$appdir/usr/bin/sharex"
 ln -s ../lib/sharex/app/sharex-trigger "$appdir/usr/bin/sharex-trigger"
+ln -s ../lib/sharex/app/sharexcli "$appdir/usr/bin/sharexcli"
 sed 's|/usr/bin/sharex|sharex|' "$staging/root/usr/share/applications/sharex.desktop" >"$appdir/sharex.desktop"
 cp -a "$staging/root/usr/share/icons/hicolor/256x256/apps/sharex.png" "$appdir/sharex.png"
 ln -s sharex.png "$appdir/.DirIcon"
@@ -83,12 +84,17 @@ if [ "${1:-}" = "--trigger" ]; then
   shift
   exec "$here/usr/lib/sharex/app/sharex-trigger" "$@"
 fi
+if [ "${1:-}" = "--cli" ]; then
+  shift
+  exec "$here/usr/lib/sharex/app/sharexcli" "$@"
+fi
 exec "$here/usr/lib/sharex/app/sharex" "$@"
 APPRUN
 chmod +x "$appdir/AppRun"
 chmod -R u+rwX,go+rX "$appdir"
 
-rm -f "$staging/root/usr/lib/sharex/app/ffmpeg" "$staging/root/usr/lib/sharex/app/Licenses/FFmpeg_license.txt"
+# The licence stays: the FFmpeg libraries of the Video editor ship in every package.
+rm -f "$staging/root/usr/lib/sharex/app/ffmpeg"
 
 license_entry=""
 if [ -f "$staging/root/usr/share/licenses/sharex/LICENSE.txt" ]; then
@@ -123,6 +129,9 @@ contents:
     type: symlink
   - src: /usr/lib/sharex/app/sharex-trigger
     dst: /usr/bin/sharex-trigger
+    type: symlink
+  - src: /usr/lib/sharex/app/sharexcli
+    dst: /usr/bin/sharexcli
     type: symlink
   - src: $staging/root/usr/share/applications/sharex.desktop
     dst: /usr/share/applications/sharex.desktop

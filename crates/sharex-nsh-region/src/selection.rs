@@ -157,6 +157,18 @@ impl CaptureRegion {
         CaptureRegion { shape: self.shape, bounds: self.bounds.offset(dx, dy), points: self.points.iter().map(|(x, y)| (x + dx, y + dy)).collect() }
     }
 
+    /// The region moved and stretched into `bounds`; a freehand region's points follow.
+    pub fn fitted(&self, bounds: RectD) -> CaptureRegion {
+        let from = self.bounds;
+        let along = |v: f64, from: f64, size: f64, to: f64, new: f64| if size > 0.0 { to + (v - from) * new / size } else { to };
+        let points = self
+            .points
+            .iter()
+            .map(|&(x, y)| (along(x, from.x, from.width, bounds.x, bounds.width), along(y, from.y, from.height, bounds.y, bounds.height)))
+            .collect();
+        CaptureRegion { shape: self.shape, bounds, points }
+    }
+
     /// The region with `bounds` in place of its own. It does not clip: `RegionCapture::set_selection` does
     /// (`SetSelection`).
     pub fn with_bounds(&self, bounds: RectD) -> CaptureRegion {
@@ -311,42 +323,6 @@ pub fn dim_holes(clear: &[CaptureRegion], area: RectD) -> Option<Vec<CaptureRegi
         .collect();
     let overlap = holes.iter().enumerate().any(|(i, a)| holes[i + 1..].iter().any(|b| a.bounds.intersect(&b.bounds).is_valid()));
     (!overlap).then_some(holes)
-}
-
-/// `GetUncoveredRectangles`: the part of `surface` that none of `covered` overlap, as rectangles, so overlapping
-/// regions are never dimmed twice or left with dimmed seams.
-pub fn uncovered_rects(surface: RectD, covered: &[RectD]) -> Vec<RectD> {
-    let regions: Vec<RectD> = covered.iter().map(|r| r.intersect(&surface)).filter(RectD::is_valid).collect();
-    if regions.is_empty() {
-        return vec![surface];
-    }
-    let mut columns: Vec<f64> = vec![surface.x, surface.right()];
-    for r in &regions {
-        columns.push(r.x);
-        columns.push(r.right());
-    }
-    columns.sort_by(f64::total_cmp);
-    columns.dedup();
-    let mut result = Vec::new();
-    for pair in columns.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
-        if right <= left {
-            continue;
-        }
-        let mut spans: Vec<(f64, f64)> = regions.iter().filter(|r| r.x <= left && r.right() >= right).map(|r| (r.y, r.bottom())).collect();
-        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut y = surface.y;
-        for (top, bottom) in spans {
-            if top > y {
-                result.push(RectD::new(left, y, right - left, top - y));
-            }
-            y = y.max(bottom);
-        }
-        if surface.bottom() > y {
-            result.push(RectD::new(left, y, right - left, surface.bottom() - y));
-        }
-    }
-    result
 }
 
 /// `NormalizeMagnifierPixelCount`: odd, within the limits, and leaving at least three physical pixels per cell.
@@ -604,22 +580,6 @@ mod tests {
         // Past the opposite edge it stops at one pixel.
         assert_eq!(ResizeNode::LeftCenter.resize(&r, (500.0, 0.0)), RectD::new(109.0, 10.0, 1.0, 50.0));
         assert_eq!(ResizeNode::BottomCenter.resize(&r, (99.0, -100.0)), RectD::new(10.0, 10.0, 100.0, 1.0));
-    }
-
-    #[test]
-    fn uncovered_rectangles_tile_the_rest_of_the_surface() {
-        let surface = RectD::new(0.0, 0.0, 100.0, 100.0);
-        let covered = [RectD::new(10.0, 10.0, 30.0, 30.0), RectD::new(20.0, 20.0, 30.0, 30.0)];
-        let rest = uncovered_rects(surface, &covered);
-        let area: f64 = rest.iter().map(|r| r.width * r.height).sum();
-        // 10000 - (900 + 900 - 400 overlap).
-        assert_eq!(area, 10000.0 - 1400.0);
-        for r in &rest {
-            for c in &covered {
-                assert!(!r.intersect(c).is_valid());
-            }
-        }
-        assert_eq!(uncovered_rects(surface, &[]), vec![surface]);
     }
 
     #[test]

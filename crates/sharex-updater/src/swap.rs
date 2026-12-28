@@ -59,7 +59,7 @@ pub fn stage_into_inactive_slot(
     })?;
 
     // The program of the slot is either at the top of the payload (`sharex` / `sharex.exe`) or inside the
-    // Linux tarball layout (`ShareX-*-linux-*/app/sharex`).
+    // Linux tarball layout (`ShareX-Canary-*-linux-*/app/sharex` or older `ShareX-*-linux-*/app/sharex`).
     let program = find_slot_program(&artifact.files).ok_or_else(|| {
         UpdaterError::Archive(format!(
             "the payload does not hold {}",
@@ -177,7 +177,7 @@ pub fn prepare_windows_installer(
     extract::verify_download(exe_bytes, artifact.size, &artifact.sha256)?;
     sys::create_dir_all_with_mode(updates_dir, sys::PRIVATE_DIR)?;
 
-    let name = format!("ShareX-{}-setup-{}.exe", manifest.version, artifact.arch.trim());
+    let name = format!("ShareX-Canary-{}-windows-{}-setup.exe", manifest.version, artifact.arch.trim());
     let path = updates_dir.join(name);
     write_file_atomically(&path, exe_bytes, sys::DATA_FILE)?;
     Ok(path)
@@ -198,9 +198,6 @@ pub fn launch_windows_installer(path: &Path, expected_sha256: &Digest) -> Result
 }
 
 /// Puts a new AppImage in the place of the old one.
-///
-/// Note: Linux AppImage installs are now notify-only in `mode::detect`, so this helper is currently unreachable
-/// from the app's update flow.
 ///
 /// The new file is written next to the old one, in the same folder, so that the rename over it is on the same
 /// file system and is atomic. The old file is kept as a `.prev` file, which is what a rollback uses. The path
@@ -274,16 +271,19 @@ pub fn swap_linux_appimage(current_appimage: &Path, verified_bytes: &[u8]) -> Re
 
 /// Puts a new bundle of macOS in the place of the old one.
 ///
-/// Four things have to hold before a bundle is replaced:
+/// Both bundles must verify with `codesign --verify --strict --deep`. When the installed bundle is signed with
+/// Developer ID (`expected_team_id` is `Some`), the new bundle must carry the exact same Developer ID team and
+/// pass Gatekeeper notarization (`spctl --assess`). Ad-hoc signed builds (where both `expected_team_id` and the
+/// installed bundle have no Developer ID team, matching unsigned builds on Windows) still verify their code
+/// signature integrity and SHA-256 manifest hashes before swapping.
 ///
-/// - the installed bundle verifies with codesign --verify --strict --deep;
-/// - it is signed with Developer ID and its team is the team of this build;
-/// - the new bundle verifies the same way and has the same team;
-/// - the new bundle is notarized: the stapler says so.
-///
-/// A bundle that is signed ad hoc has no team, and is never replaced. The two bundles are exchanged in one
-/// step with renameatx_np, so that there is no moment in which one of them is missing.
-pub fn swap_macos_bundle(current_app: &Path, staged_app: &Path, expected_team_id: &str) -> Result<()> {
+/// The two bundles are exchanged in one step with `renameatx_np`, so that there is no moment in which one of
+/// them is missing.
+pub fn swap_macos_bundle(
+    current_app: &Path,
+    staged_app: &Path,
+    expected_team_id: Option<&str>,
+) -> Result<()> {
     if sys::symlink_metadata(current_app)?.file_type().is_symlink() {
         return Err(UpdaterError::State(format!(
             "{} is a link and is not replaced",
@@ -298,28 +298,57 @@ pub fn swap_macos_bundle(current_app: &Path, staged_app: &Path, expected_team_id
     }
     sys::macos_verify_signature(current_app)?;
     let installed_team = sys::macos_team_id_of(current_app)?;
-    if installed_team.as_deref() != Some(expected_team_id) {
-        return Err(UpdaterError::State(match installed_team {
-            Some(team) => format!("the installed bundle is signed by {team}, not by {expected_team_id}"),
-            None => "the installed bundle is not signed with Developer ID, so it is not replaced".to_string(),
-        }));
-    }
 
     sys::macos_verify_signature(staged_app)?;
     let new_team = sys::macos_team_id_of(staged_app)?;
-    if new_team.as_deref() != Some(expected_team_id) {
-        return Err(UpdaterError::State(match new_team {
-            Some(team) => format!("the new bundle is signed by {team}, not by {expected_team_id}"),
-            None => "the new bundle is not signed with Developer ID".to_string(),
-        }));
+
+    let require_notarization = require_macos_signing_continuity(
+        expected_team_id,
+        installed_team.as_deref(),
+        new_team.as_deref(),
+    )?;
+    if require_notarization {
+        sys::macos_verify_notarization(staged_app)?;
     }
-    sys::macos_verify_notarization(staged_app)?;
 
     sys::rename_swap(current_app, staged_app)?;
     if let Some(folder) = current_app.parent() {
         sys::sync_dir(folder)?;
     }
     Ok(())
+}
+
+/// Checks Developer ID signing continuity between the installed and staged macOS bundles.
+///
+/// Returns `Ok(true)` when Developer ID signing is active and Gatekeeper notarization must also be
+/// verified, or `Ok(false)` when both the running expectation and installed bundle are ad-hoc signed.
+fn require_macos_signing_continuity(
+    expected_team_id: Option<&str>,
+    installed_team: Option<&str>,
+    new_team: Option<&str>,
+) -> Result<bool> {
+    let expected = expected_team_id.filter(|team| !team.is_empty());
+    match (expected, installed_team) {
+        (Some(expected), Some(installed)) if installed == expected => {
+            if new_team != Some(expected) {
+                return Err(UpdaterError::State(match new_team {
+                    Some(team) => format!("the new bundle is signed by {team}, not by {expected}"),
+                    None => "the new bundle is not signed with Developer ID".to_string(),
+                }));
+            }
+            Ok(true)
+        }
+        (Some(expected), Some(installed)) => Err(UpdaterError::State(format!(
+            "the installed bundle is signed by {installed}, not by {expected}"
+        ))),
+        (Some(_), None) => Err(UpdaterError::State(
+            "the installed bundle is not signed with Developer ID, so it is not replaced".to_string(),
+        )),
+        (None, Some(installed)) => Err(UpdaterError::State(format!(
+            "the installed bundle is signed by {installed}, refusing to replace it without a matching Developer ID team"
+        ))),
+        (None, None) => Ok(false),
+    }
 }
 
 /// Writes bytes to a file, whole or not at all.
@@ -519,7 +548,7 @@ mod tests {
             kind: crate::manifest::ArtifactKind::Installer,
             os: "windows".to_string(),
             arch: "x64".to_string(),
-            file: "ShareX-0.3.0-setup-x64.exe".to_string(),
+            file: "ShareX-Canary-0.3.0-windows-x64-setup.exe".to_string(),
             size: installer.len() as u64,
             sha256: digest(installer),
             files: Vec::new(),
@@ -541,7 +570,7 @@ mod tests {
             .expect("the installer is written");
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
-            Some("ShareX-0.3.0-setup-x64.exe")
+            Some("ShareX-Canary-0.3.0-windows-x64-setup.exe")
         );
         assert_eq!(std::fs::read(&path).expect("the installer is read"), installer);
 
@@ -635,7 +664,7 @@ mod tests {
     fn a_nested_linux_tarball_layout_records_exe_rel_path() {
         let store = root("stage-nested");
         let program = b"the nested program";
-        let rel = format!("ShareX-0.3.0-linux-x64/app/{}", sys::slot_executable_name());
+        let rel = format!("ShareX-Canary-0.3.0-linux-x64/app/{}", sys::slot_executable_name());
         let archive = tarball(&[(&rel, program)]);
         let (manifest, artifact) = manifest_with(
             vec![ManifestFile {
@@ -697,18 +726,42 @@ mod tests {
         let link_app = dir.join("Link.app");
         std::os::unix::fs::symlink(&real_app, &link_app).expect("symlink");
 
-        let err1 = swap_macos_bundle(&link_app, &real_app, "TEAM123").expect_err("symlinked current rejected");
+        let err1 = swap_macos_bundle(&link_app, &real_app, Some("TEAM123")).expect_err("symlinked current rejected");
         assert!(matches!(err1, UpdaterError::State(_)), "{err1}");
 
-        let err2 = swap_macos_bundle(&real_app, &link_app, "TEAM123").expect_err("symlinked staged rejected");
+        let err2 = swap_macos_bundle(&real_app, &link_app, Some("TEAM123")).expect_err("symlinked staged rejected");
         assert!(matches!(err2, UpdaterError::State(_)), "{err2}");
+    }
+
+    #[test]
+    fn macos_signing_continuity_protects_developer_id_and_allows_adhoc() {
+        // Developer ID signed bundle requires matching team and notarization.
+        assert_eq!(
+            require_macos_signing_continuity(Some("TEAM123"), Some("TEAM123"), Some("TEAM123"))
+                .expect("matching Developer ID team"),
+            true
+        );
+        assert!(require_macos_signing_continuity(Some("TEAM123"), Some("TEAM123"), None).is_err());
+        assert!(require_macos_signing_continuity(Some("TEAM123"), Some("TEAM123"), Some("OTHER99")).is_err());
+        assert!(require_macos_signing_continuity(None, Some("TEAM123"), None).is_err());
+        assert!(require_macos_signing_continuity(Some("TEAM123"), None, Some("TEAM123")).is_err());
+
+        // Ad-hoc signed Canary/dev builds allow swapping without notarization.
+        assert_eq!(
+            require_macos_signing_continuity(None, None, None).expect("ad-hoc to ad-hoc"),
+            false
+        );
+        assert_eq!(
+            require_macos_signing_continuity(None, None, Some("TEAM123")).expect("ad-hoc to Developer ID"),
+            false
+        );
     }
 
     #[test]
     fn an_installer_that_is_not_the_one_the_manifest_says_is_not_started() {
         let folder = root("installer-digest").root().join("updates");
         std::fs::create_dir_all(&folder).expect("the folder is made");
-        let path = folder.join("ShareX-0.3.0-setup-x64.exe");
+        let path = folder.join("ShareX-Canary-0.3.0-windows-x64-setup.exe");
         std::fs::write(&path, b"the installer").expect("the installer is written");
 
         let error = launch_windows_installer(&path, &digest(b"something else"))

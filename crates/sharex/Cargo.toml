@@ -13,12 +13,15 @@ path = "src/main.rs"
 env_logger.workspace = true
 nsh-core.workspace = true
 serde_json.workspace = true
+sharex-audio-editor.workspace = true
 sharex-capture.workspace = true
 sharex-core.workspace = true
 sharex-ipc.workspace = true
 sharex-nsh-app.workspace = true
 sharex-session.workspace = true
+sharex-destination-extensions.workspace = true
 sharex-uploaders.workspace = true
+sharexcli.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux.workspace = true

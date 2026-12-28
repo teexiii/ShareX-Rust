@@ -4,6 +4,7 @@
 use crate::store::AppStore;
 use sharex_core::enums::AfterCaptureTasks;
 use sharex_core::settings::TaskSettings;
+pub(crate) use sharex_core::upload_policy::disabled_upload_message_for as upload_refusal_message;
 use sharex_l10n::{main as m, tr};
 
 /// `Links.Website`.
@@ -98,17 +99,6 @@ pub(crate) fn with_disable_upload_policy_for_test<R>(policy: bool, f: impl FnOnc
     let prev = TEST_DISABLE_UPLOAD_POLICY.with(|c| c.replace(Some(policy)));
     let _reset = Reset(prev);
     f()
-}
-
-/// Refusal message when uploads are disabled: system policy wins, then the user setting (matching GPUI `upload.rs`).
-pub(crate) fn upload_refusal_message(system_disabled: bool, setting_disabled: bool) -> Option<&'static str> {
-    if system_disabled {
-        Some(tr(m::YourSystemAdminDisabledTheUploadFeature))
-    } else if setting_disabled {
-        Some(tr(m::ThisFeatureWillNotWorkWhenDisableUploadOptionIsEnabled))
-    } else {
-        None
-    }
 }
 
 /// Runs GPUI's `test_image_upload(as_file)` through the normal NSH capture/upload task pipeline.
@@ -210,6 +200,19 @@ pub fn guard_record(target: &str, level: log::Level, message: &str) -> Option<St
     Some(message.to_string())
 }
 
+/// Whether NSH already logged this SVG warning. NSH repeats it each time it reads the same icon, several times per
+/// start; the first one says all there is.
+fn is_repeated_svg_warning(target: &str, message: &str) -> bool {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    if !target.starts_with("nsh_core::svg") {
+        return false;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    !seen.insert(message.to_string())
+}
+
 /// Logs to the console sink and to `sharex_core::debug_log` (matching GPUI `crates/sharex/src/main.rs` `init_logger`).
 pub struct DebugForwardingLogger<L>(pub L);
 
@@ -223,6 +226,9 @@ impl<L: ConsoleLog> log::Log for DebugForwardingLogger<L> {
             return;
         }
         let message = record.args().to_string();
+        if is_repeated_svg_warning(record.target(), &message) {
+            return;
+        }
         match guard_record(record.target(), record.level(), &message) {
             None => {}
             Some(text) if text == message => {
@@ -750,6 +756,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_svg_warning_is_logged_once() {
+        let target = "nsh_core::svg::drawing";
+        assert!(!is_repeated_svg_warning(target, "svg: test warning"));
+        assert!(is_repeated_svg_warning(target, "svg: test warning"));
+        assert!(!is_repeated_svg_warning(target, "svg: another test warning"));
+        assert!(!is_repeated_svg_warning("sharex_nsh_app", "svg: test warning"));
+    }
+
+    #[test]
     fn debug_menu_order_and_upload_visibility_match_gpui() {
         assert_eq!(
             debug_menu_items(true),
@@ -884,19 +899,22 @@ mod tests {
 
         let report = build_display_diagnostics_report(&snap);
         assert_eq!(report.monitors.len(), 2);
-        assert!(report.text.starts_with("ShareX display diagnostics\n=========================="));
-        assert!(report.text.contains("ShareX\n"));
-        assert!(report.text.contains("Operating system\n"));
-        assert!(report.text.contains("Arch Linux"));
-        assert!(report.text.contains("wayland"));
-        assert!(report.text.contains("Hyprland"));
-        assert!(report.text.contains("Monitor 1 (primary)\n"));
-        assert!(report.text.contains("(0, 0) 3840 x 2160"));
-        assert!(report.text.contains("(0, 32) 3840 x 2128"));
-        assert!(report.text.contains("125%"));
-        assert!(report.text.contains("Monitor 2\n"));
-        assert!(report.text.contains("(3840, 0) 2560 x 1440"));
-        assert!(report.text.contains("100%"));
+        #[cfg(windows)]
+        assert!(report.text.contains("\r\n"));
+        let normalized = report.text.replace("\r\n", "\n");
+        assert!(normalized.starts_with("ShareX display diagnostics\n=========================="));
+        assert!(normalized.contains("ShareX\n"));
+        assert!(normalized.contains("Operating system\n"));
+        assert!(normalized.contains("Arch Linux"));
+        assert!(normalized.contains("wayland"));
+        assert!(normalized.contains("Hyprland"));
+        assert!(normalized.contains("Monitor 1 (primary)\n"));
+        assert!(normalized.contains("(0, 0) 3840 x 2160"));
+        assert!(normalized.contains("(0, 32) 3840 x 2128"));
+        assert!(normalized.contains("125%"));
+        assert!(normalized.contains("Monitor 2\n"));
+        assert!(normalized.contains("(3840, 0) 2560 x 1440"));
+        assert!(normalized.contains("100%"));
 
         let dir = std::env::temp_dir().join(format!("sharex-diag-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -958,10 +976,11 @@ mod tests {
         };
         let report = build_display_diagnostics_report(&failed_snap);
         assert!(report.monitors.is_empty());
-        assert!(!report.text.contains("1920 x 1080"));
-        assert!(report.text.contains("Monitors\n"));
-        assert!(report.text.contains("Unavailable"));
-        assert!(report.text.contains("portal denied"));
+        let normalized = report.text.replace("\r\n", "\n");
+        assert!(!normalized.contains("1920 x 1080"));
+        assert!(normalized.contains("Monitors\n"));
+        assert!(normalized.contains("Unavailable"));
+        assert!(normalized.contains("portal denied"));
     }
 
     #[test]

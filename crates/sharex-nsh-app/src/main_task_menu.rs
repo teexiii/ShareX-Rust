@@ -2,12 +2,15 @@
 //! empty-area menu, task shortcuts (`Ctrl+C`, `Ctrl+V`, `Ctrl+U`, `Ctrl+D`, `Ctrl+E`, `Ctrl+P`, `Enter`, `Delete`),
 //! and command execution (`UploadInfoManager`, `UploadInfoStatus`).
 
-use nsh_core::element::desktop::MenuItem;
+use nsh_core::{
+    element::desktop::MenuItem,
+    prelude::blocking,
+};
 use sharex_core::{
     TaskStatus, TaskViewMode,
     destinations::{FILE_DESTINATIONS, URL_SHARING_SERVICES, URL_SHORTENERS},
     external_program::{ExternalProgram, check_extension},
-    files::{IMAGE_EXTENSIONS, file_name, file_name_extension, file_stem, is_image_file, is_text_file, is_video_file},
+    files::{IMAGE_EXTENSIONS, file_name, file_name_extension, file_stem, is_audio_file, is_image_file, is_text_file, is_video_file},
     name_parser::{NameParser, NameParserType},
     settings::ImageCombinerOrientation,
 };
@@ -50,6 +53,7 @@ pub struct Status {
     pub thumbnail_file_exists: bool,
     pub image_file: bool,
     pub video_file: bool,
+    pub audio_file: bool,
     pub text_file: bool,
     pub gif_file: bool,
     pub working: bool,
@@ -102,6 +106,7 @@ impl Status {
             thumbnail_file_exists: thumbnail.is_some_and(exists),
             image_file: existing.is_some_and(is_image_file),
             video_file: existing.is_some_and(is_video_file),
+            audio_file: existing.is_some_and(is_audio_file),
             text_file: existing.is_some_and(is_text_file),
             gif_file: existing
                 .is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif"))),
@@ -170,6 +175,8 @@ pub enum Command {
     EditImage,
     PhotoEditor,
     ResizeImage,
+    EditVideo,
+    EditAudio,
     TrimVideo,
     TrimGif,
     BeautifyImage,
@@ -411,7 +418,15 @@ pub fn task_menu(input: &MenuInput) -> Vec<Node> {
     );
     add(
         idle && s.video_file,
+        item(Command::EditVideo, tr(sharex_l10n::video_editor::EditVideo), i::FILM),
+    );
+    add(
+        idle && s.video_file,
         item(Command::TrimVideo, tr(m::MainWindow_TrimVideo), i::SCISSORS),
+    );
+    add(
+        idle && s.audio_file,
+        item(Command::EditAudio, tr(sharex_l10n::audio_editor::EditAudio), i::AUDIO),
     );
     add(
         idle && s.gif_file,
@@ -1237,6 +1252,16 @@ pub fn run_command(
             }
             store.open_tool(ActiveTool::AnalyzeImage);
         }
+        Command::EditVideo => {
+            // Every video that is selected goes on one timeline.
+            let files: Vec<_> = entries.iter().filter_map(|e| e.path.as_ref()).map(PathBuf::from).filter(|p| crate::video_editor::is_video(p)).collect();
+            crate::video_editor::open(store, files);
+        }
+        Command::EditAudio => {
+            if let Some(p) = entries.first().and_then(|e| e.path.as_ref()) {
+                crate::audio_editor::open(store, PathBuf::from(p));
+            }
+        }
         Command::TrimVideo => {
             if let Some(p) = entries.first().and_then(|e| e.path.as_ref()) {
                 store.tools.video_trimmer_initial_file.set(Some(PathBuf::from(p)));
@@ -1254,14 +1279,20 @@ pub fn run_command(
             store.open_editor_beautifier(path);
         }
         Command::DeleteItem => {
-            store.remove_tasks(&ids);
+            if !ids.is_empty() {
+                store.remove_tasks(&ids);
+            }
         }
         Command::DeleteFile => {
+            if ids.is_empty() {
+                return;
+            }
             let app_cfg = crate::store_settings::load_app_config();
             if app_cfg.show_file_delete_confirmation
                 && !crate::store_settings::headless()
             {
                 store.delete_confirm_ids.set(ids);
+                store.delete_confirm_file.set(None);
                 store.delete_confirm_dont_remind.set(false);
                 store.delete_confirm_open.set(true);
             } else {
@@ -1321,7 +1352,7 @@ pub fn run_command(
                 crate::flow_diagnostics::open_entry_response(store, e);
             }
         }
-        Command::ClearTasks => store.clear_all_tasks(),
+        Command::ClearTasks => store.request_clear_view(),
         Command::SwitchView => store.toggle_view_mode(),
         Command::RunAction(index) => {
             let action = crate::store_settings::load_app_config()
@@ -1512,36 +1543,71 @@ fn copy_items(
 }
 
 pub fn execute_delete_files(store: AppStore, ids: &[u64]) {
-    let entries = store.entries.get_untracked();
-    let mut failed_ids = Vec::new();
-    let mut failed_paths = Vec::new();
-    for id in ids {
-        if let Some(entry) = entries.iter().find(|e| e.id == *id)
-            && let Some(ref p) = entry.path
-        {
-            let path = Path::new(p);
-            if path.is_file() {
-                if let Err(err) = send_to_recycle_bin(path) {
-                    log::warn!("{} was not deleted: {err}", path.display());
-                    failed_ids.push(*id);
-                    failed_paths.push(p.clone());
-                }
+    let tasks = store.entries.with_untracked(|entries| {
+        entries
+            .iter()
+            .filter(|entry| ids.contains(&entry.id))
+            .map(|entry| (entry.id, entry.path.clone()))
+            .collect::<Vec<_>>()
+    });
+    let job = blocking(move || {
+        let mut removed = Vec::new();
+        let mut failed = Vec::new();
+        for (id, path) in tasks {
+            if let Some(path) = path
+                && Path::new(&path).is_file()
+                && let Err(error) = send_to_recycle_bin(Path::new(&path))
+            {
+                log::warn!("{path} was not deleted: {error}");
+                failed.push(path);
+            } else {
+                removed.push(id);
             }
         }
+        (removed, failed)
+    });
+    store.spawn_history(async move {
+        if let Ok((removed, failed)) = job.await {
+            store.forget_trashed_tasks(&removed);
+            if !failed.is_empty() {
+                store.status_line.set(format!(
+                    "{} {}",
+                    tr(m::MainWindow_DeleteFilesNotTrashed),
+                    failed.join(", ")
+                ));
+            }
+        }
+    });
+}
+
+/// Deletes a file from the toast (`ConfirmFileDelete`): asked first while the setting is on.
+pub(crate) fn request_delete_file(store: AppStore, path: PathBuf) {
+    if crate::store_settings::load_app_config().show_file_delete_confirmation && !crate::store_settings::headless() {
+        store.delete_confirm_ids.set(Vec::new());
+        store.delete_confirm_file.set(Some(path));
+        store.delete_confirm_dont_remind.set(false);
+        store.delete_confirm_open.set(true);
+    } else {
+        delete_file(store, path);
     }
-    let to_remove: Vec<u64> = ids
-        .iter()
-        .copied()
-        .filter(|id| cfg!(windows) || !failed_ids.contains(id))
-        .collect();
-    store.remove_tasks(&to_remove);
-    if !failed_paths.is_empty() {
-        store.status_line.set(format!(
-            "{} {}",
-            tr(m::MainWindow_DeleteFilesNotTrashed),
-            failed_paths.join(", ")
-        ));
+}
+
+/// Sends a file to the Recycle Bin or the trash, and its task rows with it.
+pub(crate) fn delete_file(store: AppStore, path: PathBuf) {
+    let text = path.to_string_lossy().into_owned();
+    let ids = store.entries.with_untracked(|entries| {
+        entries.iter().filter(|e| e.path.as_deref() == Some(text.as_str())).map(|e| e.id).collect::<Vec<_>>()
+    });
+    if !ids.is_empty() {
+        execute_delete_files(store, &ids);
+        return;
     }
+    let job = blocking(move || !path.is_file() || send_to_recycle_bin(&path).inspect_err(|e| log::warn!("{} was not deleted: {e}", path.display())).is_ok());
+    store.spawn_history(async move {
+        if !matches!(job.await, Ok(true)) {
+            store.status_line.set(format!("{} {text}", tr(m::MainWindow_DeleteFilesNotTrashed)));
+        }
+    });
 }
 
 pub fn send_to_recycle_bin(path: &Path) -> std::io::Result<()> {
@@ -1578,9 +1644,34 @@ pub fn send_to_recycle_bin(path: &Path) -> std::io::Result<()> {
             )))
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
-        std::fs::remove_file(path)
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+            SHFileOperationW,
+        };
+        // A list of paths, each ended by a null, and the list by another one.
+        let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        // `FOF_WANTNUKEWARNING`: the shell asks before it deletes for good a file the bin cannot take.
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING) as u16,
+            ..Default::default()
+        };
+        // SAFETY: `op` is fully initialised and `from` outlives the call.
+        let result = unsafe { SHFileOperationW(&mut op) };
+        if result == 0 && op.fAnyOperationsAborted == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("SHFileOperationW returned {result:#x}")))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Err(std::io::Error::other(format!("no trash for {}", path.display())))
     }
 }
 
@@ -1648,6 +1739,7 @@ mod tests {
             thumbnail_file_exists: true,
             image_file: true,
             video_file: true,
+            audio_file: true,
             text_file: true,
             gif_file: true,
             working: false,
@@ -1675,6 +1767,8 @@ mod tests {
             tr(m::MainWindow_EditImage),
             tr(m::MainWindow_EditImageInPhotoEditor),
             tr(m::MainWindow_ResizeImage),
+            tr(sharex_l10n::video_editor::EditVideo),
+            tr(sharex_l10n::audio_editor::EditAudio),
             tr(m::MainWindow_TrimVideo),
             tr(m::MainWindow_TrimAnimatedGif),
             tr(m::MainWindow_BeautifyImage),

@@ -10,9 +10,15 @@ nsh-base.workspace = true
 nsh-core.workspace = true
 sharex-annotate.workspace = true
 sharex-capture.workspace = true
+sharex-core.workspace = true
 sharex-icons.workspace = true
 sharex-l10n.workspace = true
 sharex-nsh-editor.workspace = true
 sharex-nsh-ui.workspace = true
 sharex-render.workspace = true
 sharex-theme.workspace = true
+tiny-skia.workspace = true
+
+[dev-dependencies]
+nsh-engine.workspace = true
+nsh-testing.workspace = true

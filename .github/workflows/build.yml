@@ -48,10 +48,11 @@ jobs:
       profile: ${{ steps.meta.outputs.profile }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
-      # Whether the Windows binaries are signed in this run: only for a release tag, and only once the signing account
-      # is set up (the repository variable SIGNING_ENDPOINT; the Azure IDs are secrets of the windows-signing
-      # environment). A run started by hand never signs, whatever branch it runs on.
-      sign_windows: ${{ steps.meta.outputs.is_tag == 'true' && vars.SIGNING_ENDPOINT != '' }}
+      # Whether the Windows binaries are signed in this run: only for a release tag, and only once ShareX-Canary's own
+      # signing account is set up (the repository variable CANARY_SIGNING_ENDPOINT; the Azure IDs are secrets of the
+      # windows-signing environment). ShareX-Canary is separate from ShareX-Rust/ShareX-GPUI, so it does not read the
+      # inherited ShareX-Rust SIGNING_ENDPOINT variable. A run started by hand never signs, whatever branch it runs on.
+      sign_windows: ${{ steps.meta.outputs.is_tag == 'true' && vars.CANARY_SIGNING_ENDPOINT != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,7 +203,7 @@ jobs:
         #   # A release tag builds without the Dev flag (main_window::DEV); every other build keeps it.
         #   SHAREX_DEV: ${{ needs.prepare.outputs.is_tag == 'true' && 'false' || 'true' }}
         run: |
-          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ matrix.target }}" -p sharex -p sharex-launcher -p sharex-trigger -p sharex-native-messaging-host --locked
+          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ matrix.target }}" -p sharex -p sharex-launcher -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
 
       - name: Smoke check x64 binary
         if: matrix.arch == 'x64'
@@ -210,6 +211,7 @@ jobs:
         run: |
           & "target\${{ matrix.target }}\${{ needs.prepare.outputs.profile }}\sharex.exe" --version
           & "target\${{ matrix.target }}\${{ needs.prepare.outputs.profile }}\sharex-trigger.exe" --version
+          & "target\${{ matrix.target }}\${{ needs.prepare.outputs.profile }}\sharexcli.exe" --version
 
       # The notices are written from Cargo.lock with `cargo metadata`, so they are written here, where the toolchain is,
       # and the packaging job (which has no toolchain and runs no build) takes them as they are.
@@ -228,6 +230,7 @@ jobs:
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/sharex.exe
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/sharex-launcher.exe
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/sharex-trigger.exe
+            target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/sharexcli.exe
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/sharex-native-messaging-host.exe
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/*.dll
             target/${{ matrix.target }}/${{ needs.prepare.outputs.profile }}/host-manifest-*.json
@@ -252,7 +255,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        # FFmpeg: BtbN's GPL shared build of FFmpeg 9.1. Its ffmpeg.exe is small and uses the libraries that the Video editor
+        # links, which the build puts next to sharex.exe (crates/sharex-ffmpeg/build.rs, from the same archive). Pinned to
+        # the same autobuild as packaging/linux/install-linux.sh; move all three together.
+        include:
+          - arch: x64
+            ffmpeg: ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1
+            ffmpeg_sha256: 65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
+          - arch: arm64
+            ffmpeg: ffmpeg-n9.1-7-gb19b76de55-winarm64-gpl-shared-9.1
+            ffmpeg_sha256: 5345e39b2db418beea68b6a89786510136075ab01c2ac4907d2fca0a5279197a
     env:
       SIGN: ${{ needs.prepare.outputs.sign_windows }}
       PREBUILT: ${{ github.workspace }}\prebuilt
@@ -268,27 +280,28 @@ jobs:
           name: windows-build-${{ matrix.arch }}
           path: prebuilt
 
-      # FFmpeg for screen recording and the video tools: BtbN's latest GPL build of FFmpeg 9.1, as the C# release ships.
       # ffmpeg.exe goes next to sharex.exe, where resolve_ffmpeg_path finds it, and is signed below with ShareX's
-      # executables; its licence goes into Licenses\. The archive is only unpacked here, nothing in it is run.
+      # executables. The archive is checked against its pinned hash and only unpacked; nothing in it runs here.
       - name: Download FFmpeg
         shell: pwsh
         env:
-          FFMPEG_VERSION: "9.1"
+          FFMPEG: ${{ matrix.ffmpeg }}
+          FFMPEG_SHA256: ${{ matrix.ffmpeg_sha256 }}
         run: |
-          $platform = if ("${{ matrix.arch }}" -eq "arm64") { "winarm64" } else { "win64" }
-          $name = "ffmpeg-n$env:FFMPEG_VERSION-latest-$platform-gpl-$env:FFMPEG_VERSION"
-          $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
-          $extract = Join-Path $env:RUNNER_TEMP "ffmpeg"
-          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$name.zip" -OutFile $archive
-          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
-          foreach ($file in @("bin\ffmpeg.exe", "LICENSE.txt")) {
-            if (-not (Test-Path -LiteralPath (Join-Path $extract "$name\$file") -PathType Leaf)) {
-              throw "$file was not found in $name.zip"
-            }
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$env:FFMPEG.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) { throw "$env:FFMPEG.zip has SHA-256 $hash, expected $env:FFMPEG_SHA256" }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          # The build has put the other libraries there already; avdevice is only for ffmpeg.exe.
+          foreach ($name in 'ffmpeg.exe', 'avdevice-63.dll') { Copy-Item "$dir\$env:FFMPEG\bin\$name" "$env:PREBUILT\$name" -Force }
+          foreach ($file in Get-ChildItem "$dir\$env:FFMPEG\bin\*.dll") {
+            $built = Join-Path $env:PREBUILT $file.Name
+            if (-not (Test-Path $built)) { throw "$($file.Name) is missing from the build (sharex-ffmpeg's build script copies it there; see its build warnings)" }
+            if ((Get-FileHash $built).Hash -ne (Get-FileHash $file.FullName).Hash) { throw "$($file.Name) of the build is not the pinned FFmpeg's" }
           }
-          Copy-Item -LiteralPath (Join-Path $extract "$name\bin\ffmpeg.exe") -Destination (Join-Path $env:PREBUILT "ffmpeg.exe") -Force
-          Copy-Item -LiteralPath (Join-Path $extract "$name\LICENSE.txt") -Destination (Join-Path $env:PREBUILT "Licenses\FFmpeg_license.txt") -Force
+          Copy-Item "$dir\$env:FFMPEG\LICENSE.txt" "$env:PREBUILT\Licenses\FFmpeg_license.txt" -Force
 
       # ONNX Runtime and DirectML come from Microsoft's NuGet packages with Microsoft's own signature. They are shipped
       # as they are: the ShareX certificate signs ShareX's executables only, and a library that has lost Microsoft's
@@ -330,11 +343,11 @@ jobs:
         uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
         with:
           cache-dependencies: false
-          endpoint: ${{ vars.SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.SIGNING_ACCOUNT_NAME }}
-          certificate-profile-name: ${{ vars.CERTIFICATE_PROFILE_NAME }}
+          endpoint: ${{ vars.CANARY_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.CANARY_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ vars.CANARY_CERTIFICATE_PROFILE_NAME }}
           files-folder: ${{ env.PREBUILT }}
-          files-folder-filter: sharex*.exe,ffmpeg.exe
+          files-folder-filter: sharex*.exe,ffmpeg.exe,av*.dll,sw*.dll
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -344,9 +357,9 @@ jobs:
       - name: Package portable zip and setup installer
         shell: pwsh
         env:
-          SIGNING_ENDPOINT: ${{ vars.SIGNING_ENDPOINT }}
-          SIGNING_ACCOUNT_NAME: ${{ vars.SIGNING_ACCOUNT_NAME }}
-          CERTIFICATE_PROFILE_NAME: ${{ vars.CERTIFICATE_PROFILE_NAME }}
+          SIGNING_ENDPOINT: ${{ vars.CANARY_SIGNING_ENDPOINT }}
+          SIGNING_ACCOUNT_NAME: ${{ vars.CANARY_SIGNING_ACCOUNT_NAME }}
+          CERTIFICATE_PROFILE_NAME: ${{ vars.CANARY_CERTIFICATE_PROFILE_NAME }}
         run: |
           .\packaging\windows\package-windows.ps1 `
             -Arch "${{ matrix.arch }}" `
@@ -359,10 +372,10 @@ jobs:
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ShareX-${{ needs.prepare.outputs.version }}-windows-${{ matrix.arch }}
+          name: ShareX-Canary-${{ needs.prepare.outputs.version }}-windows-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}\package\ShareX-${{ needs.prepare.outputs.version }}-setup-${{ matrix.arch }}.exe
-            ${{ runner.temp }}\package\ShareX-${{ needs.prepare.outputs.version }}-portable-${{ matrix.arch }}.zip
+            ${{ runner.temp }}\package\ShareX-Canary-${{ needs.prepare.outputs.version }}-windows-${{ matrix.arch }}-setup.exe
+            ${{ runner.temp }}\package\ShareX-Canary-${{ needs.prepare.outputs.version }}-windows-${{ matrix.arch }}-portable.zip
           if-no-files-found: error
 
   macos:
@@ -422,7 +435,7 @@ jobs:
         #   # A release tag builds without the Dev flag (main_window::DEV); every other build keeps it.
         #   SHAREX_DEV: ${{ needs.prepare.outputs.is_tag == 'true' && 'false' || 'true' }}
         run: |
-          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ matrix.target }}" -p sharex -p sharex-trigger -p sharex-native-messaging-host --locked
+          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ matrix.target }}" -p sharex -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
 
       - name: Import signing certificate
         if: env.HAS_SIGNING_CERTIFICATE == 'true'
@@ -457,20 +470,21 @@ jobs:
             --version "${{ needs.prepare.outputs.version }}" \
             "${{ matrix.arch }}" \
             "$RUNNER_TEMP/package"
-          ditto -x -k "$RUNNER_TEMP/package/ShareX-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.zip" "$RUNNER_TEMP/app"
+          ditto -x -k "$RUNNER_TEMP/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.zip" "$RUNNER_TEMP/app"
           plutil -lint "$RUNNER_TEMP/app/ShareX.app/Contents/Info.plist"
           codesign --verify --strict --deep "$RUNNER_TEMP/app/ShareX.app"
-          hdiutil verify "$RUNNER_TEMP/package/ShareX-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
+          hdiutil verify "$RUNNER_TEMP/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg"
           if xcrun stapler validate -q "$RUNNER_TEMP/app/ShareX.app" 2>/dev/null; then
             spctl --assess --type execute --verbose "$RUNNER_TEMP/app/ShareX.app"
           fi
           "$RUNNER_TEMP/app/ShareX.app/Contents/MacOS/sharex" --version
           "$RUNNER_TEMP/app/ShareX.app/Contents/MacOS/sharex-trigger" --version
+          "$RUNNER_TEMP/app/ShareX.app/Contents/MacOS/sharexcli" --version
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ShareX-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}
+          name: ShareX-Canary-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/package/*.dmg
             ${{ runner.temp }}/package/*.zip
@@ -538,7 +552,23 @@ jobs:
             echo "Non-Debian host: using preinstalled system dependencies"
           fi
           echo "${{ steps.target.outputs.linker_env }}=clang" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          # $ORIGIN is for the dynamic loader, not the shell: the libraries shipped next to sharex are found there.
+          echo 'RUSTFLAGS=-C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,$ORIGIN' >> "$GITHUB_ENV"
+
+      # The recording frame and region capture overlays need gtk4-layer-shell. Ubuntu 24.04 has no package for it, and
+      # without it the build succeeds but those windows are ordinary ones, which record as a black screen.
+      - name: Build gtk4-layer-shell
+        run: |
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkg-config libwayland-dev wayland-protocols
+          src="$RUNNER_TEMP/gtk4-layer-shell"
+          rm -rf "$src"
+          git clone --quiet --depth 1 --branch v1.3.0 https://github.com/wmww/gtk4-layer-shell "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = 1c963c51514581c41b9bdae08cdf69171265cdda
+          meson setup "$src/build" "$src" --prefix=/usr --buildtype=release \
+            -Dintrospection=false -Dvapi=false -Dsmoke-tests=false
+          ninja -C "$src/build"
+          sudo meson install -C "$src/build"
+          pkg-config --exists gtk4-layer-shell-0
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -574,7 +604,18 @@ jobs:
         #   # A release tag builds without the Dev flag (main_window::DEV); every other build keeps it.
         #   SHAREX_DEV: ${{ needs.prepare.outputs.is_tag == 'true' && 'false' || 'true' }}
         run: |
-          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ steps.target.outputs.target }}" -p sharex -p sharex-launcher -p sharex-trigger -p sharex-native-messaging-host --locked
+          cargo build --profile "${{ needs.prepare.outputs.profile }}" --target "${{ steps.target.outputs.target }}" -p sharex -p sharex-launcher -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
+
+      - name: Bundle gtk4-layer-shell
+        run: |
+          out="target/${{ steps.target.outputs.target }}/${{ needs.prepare.outputs.profile }}"
+          readelf -d "$out/sharex" | grep -F 'libgtk4-layer-shell.so.0' || {
+            echo "sharex was built without gtk4-layer-shell; screen recording would be black on Wayland" >&2
+            exit 1
+          }
+          mkdir -p "$out/Licenses"
+          cp -L "$(pkg-config --variable=libdir gtk4-layer-shell-0)/libgtk4-layer-shell.so.0" "$out/"
+          cp "$RUNNER_TEMP/gtk4-layer-shell/LICENSE" "$out/Licenses/gtk4-layer-shell_license.txt"
 
       - name: Install Linux packaging tools
         run: |
@@ -624,7 +665,7 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --package "$RUNNER_TEMP/package"
           ./packaging/linux/package-linux.sh \
-            "$RUNNER_TEMP/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" \
+            "$RUNNER_TEMP/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" \
             "$RUNNER_TEMP/package"
 
       - name: Smoke check tarball, .deb, and AppImage
@@ -634,11 +675,12 @@ jobs:
 
           rm -rf "$RUNNER_TEMP/tar-extract" "$RUNNER_TEMP/local" "$RUNNER_TEMP/fakehome" "$RUNNER_TEMP/appimage-check"
           mkdir -p "$RUNNER_TEMP/tar-extract" "$RUNNER_TEMP/fakehome/.config"
-          tar -C "$RUNNER_TEMP/tar-extract" -xzf "$RUNNER_TEMP/package/ShareX-${ver}-linux-${arch}.tar.gz"
+          tar -C "$RUNNER_TEMP/tar-extract" -xzf "$RUNNER_TEMP/package/ShareX-Canary-${ver}-linux-${arch}.tar.gz"
           HOME="$RUNNER_TEMP/fakehome" XDG_CONFIG_HOME="$RUNNER_TEMP/fakehome/.config" PREFIX="$RUNNER_TEMP/local" \
-            "$RUNNER_TEMP/tar-extract/ShareX-${ver}-linux-${arch}/install.sh"
+            "$RUNNER_TEMP/tar-extract/ShareX-Canary-${ver}-linux-${arch}/install.sh"
           "$RUNNER_TEMP/local/bin/sharex" --version
           "$RUNNER_TEMP/local/bin/sharex-trigger" --version
+          "$RUNNER_TEMP/local/bin/sharexcli" --version
           # A user's install runs from the launcher's slots (beside the launcher for a PREFIX outside ~/.local).
           test -x "$RUNNER_TEMP/local/lib/sharex/app/sharex-launcher"
           test -x "$RUNNER_TEMP/local/lib/sharex/app/slot_a/ffmpeg"
@@ -646,21 +688,24 @@ jobs:
           "$RUNNER_TEMP/local/lib/sharex/app/slot_a/ffmpeg" -version >/dev/null
 
           if command -v apt-get >/dev/null 2>&1; then
-            sudo apt-get install -yq "$RUNNER_TEMP/package/ShareX-${ver}-linux-${arch}.deb"
+            sudo apt-get install -yq "$RUNNER_TEMP/package/ShareX-Canary-${ver}-linux-${arch}.deb"
             /usr/bin/sharex --version
             /usr/bin/sharex-trigger --version
+            /usr/bin/sharexcli --version
             test ! -e /usr/lib/sharex/app/ffmpeg
-            test ! -e /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+            test -f /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+            test -n "$(find /usr/lib/sharex/app -maxdepth 1 -name "libavcodec.so.*")"
             command -v ffmpeg >/dev/null
             sudo apt-get remove -yq sharex
           else
-            ar t "$RUNNER_TEMP/package/ShareX-${ver}-linux-${arch}.deb" | grep -q '^data\.tar'
+            ar t "$RUNNER_TEMP/package/ShareX-Canary-${ver}-linux-${arch}.deb" | grep -q '^data\.tar'
           fi
 
           mkdir -p "$RUNNER_TEMP/appimage-check"
-          (cd "$RUNNER_TEMP/appimage-check" && "$RUNNER_TEMP/package/ShareX-${ver}-linux-${arch}.AppImage" --appimage-extract >/dev/null)
+          (cd "$RUNNER_TEMP/appimage-check" && "$RUNNER_TEMP/package/ShareX-Canary-${ver}-linux-${arch}.AppImage" --appimage-extract >/dev/null)
           "$RUNNER_TEMP/appimage-check/squashfs-root/AppRun" --version
           "$RUNNER_TEMP/appimage-check/squashfs-root/AppRun" --trigger --version
+          "$RUNNER_TEMP/appimage-check/squashfs-root/AppRun" --cli --version
           test -x "$RUNNER_TEMP/appimage-check/squashfs-root/usr/lib/sharex/app/ffmpeg"
           test -f "$RUNNER_TEMP/appimage-check/squashfs-root/usr/lib/sharex/app/Licenses/FFmpeg_license.txt"
           "$RUNNER_TEMP/appimage-check/squashfs-root/usr/lib/sharex/app/ffmpeg" -version >/dev/null
@@ -673,37 +718,41 @@ jobs:
             if [ "${{ env.HAS_LINUX_GPG_KEY }}" = "true" ]; then
               docker run --rm -v "$RUNNER_TEMP/package:/package:ro" registry.fedoraproject.org/fedora:latest bash -euo pipefail -c '
                 rpmkeys --import /package/RPM-GPG-KEY-ShareX.asc
-                rpmkeys -K "/package/ShareX-$0-linux-$1.rpm"
-                dnf install -yq "/package/ShareX-$0-linux-$1.rpm"
+                rpmkeys -K "/package/ShareX-Canary-$0-linux-$1.rpm"
+                dnf install -yq "/package/ShareX-Canary-$0-linux-$1.rpm"
                 /usr/bin/sharex --version
                 /usr/bin/sharex-trigger --version
+                /usr/bin/sharexcli --version
                 test ! -e /usr/lib/sharex/app/ffmpeg
-                test ! -e /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+                test -f /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+                test -n "$(find /usr/lib/sharex/app -maxdepth 1 -name "libavcodec.so.*")"
                 command -v ffmpeg >/dev/null
               ' "$ver" "$arch"
             else
               docker run --rm -v "$RUNNER_TEMP/package:/package:ro" registry.fedoraproject.org/fedora:latest bash -euo pipefail -c '
-                dnf install -yq "/package/ShareX-$0-linux-$1.rpm"
+                dnf install -yq "/package/ShareX-Canary-$0-linux-$1.rpm"
                 /usr/bin/sharex --version
                 /usr/bin/sharex-trigger --version
+                /usr/bin/sharexcli --version
                 test ! -e /usr/lib/sharex/app/ffmpeg
-                test ! -e /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+                test -f /usr/lib/sharex/app/Licenses/FFmpeg_license.txt
+                test -n "$(find /usr/lib/sharex/app -maxdepth 1 -name "libavcodec.so.*")"
                 command -v ffmpeg >/dev/null
               ' "$ver" "$arch"
             fi
           else
-            file "$RUNNER_TEMP/package/ShareX-${ver}-linux-${arch}.rpm" | grep -qi 'RPM'
+            file "$RUNNER_TEMP/package/ShareX-Canary-${ver}-linux-${arch}.rpm" | grep -qi 'RPM'
           fi
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}
+          name: ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.deb
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.rpm
-            ${{ runner.temp }}/package/ShareX-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.AppImage
+            ${{ runner.temp }}/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.deb
+            ${{ runner.temp }}/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.rpm
+            ${{ runner.temp }}/package/ShareX-Canary-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}.AppImage
           if-no-files-found: error
 
       - name: Upload RPM GPG public key
@@ -748,7 +797,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: Output
-          pattern: ShareX-*
+          pattern: ShareX-Canary-*
           merge-multiple: true
 
       - name: Download the RPM signing key
@@ -794,25 +843,48 @@ jobs:
 
       - name: Create release body and SHA256 table
         env:
-          # The tag and the kind of the run are read from the environment and are never written into the script: a
-          # value that is read from the environment cannot become a command.
+          # The tag, version, token and run kind are read from the environment and are never written into the script:
+          # a value that is read from the environment cannot become a command.
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           IS_TAG: ${{ needs.prepare.outputs.is_tag }}
         run: |
           mkdir -p Output
-          table="$(
-            find Output -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | sort | while IFS= read -r fname; do
-              hash="$(sha256sum "Output/$fname" | awk '{print toupper($1)}')"
-              printf '| %s | `%s` |\n' "$fname" "$hash"
-            done
-          )"
-
-          {
-            if [[ "$IS_TAG" == "true" ]]; then
-              printf '**Changelog:** https://getsharex.com/changelog#%s\n\n' "$RELEASE_TAG"
+          if [[ "$IS_TAG" == "true" ]]; then
+            args=(
+              --dir Output
+              --version "$RELEASE_VERSION"
+              --tag "$RELEASE_TAG"
+              --changelog CHANGELOG.md
+              --out RELEASE_BODY.md
+            )
+            # Fallback for tags pushed without a matching section in CHANGELOG.md: ask GitHub to generate
+            # release notes against the previous published release in this repository (ignoring historical C# v22.*
+            # tags in git history).
+            if ! python3 scripts/build-release-body.py --check-changelog --version "$RELEASE_VERSION" --changelog CHANGELOG.md >/dev/null 2>&1; then
+              gen_notes="$RUNNER_TEMP/generated-notes.md"
+              prev_tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" --jq '[.[] | select(.tag_name != env.RELEASE_TAG and (.draft | not))][0].tag_name // empty' || true)"
+              if [[ -n "$prev_tag" ]]; then
+                gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                  -f tag_name="$RELEASE_TAG" \
+                  -f previous_tag_name="$prev_tag" \
+                  --jq '.body // empty' > "$gen_notes" || true
+              else
+                gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+                  -f tag_name="$RELEASE_TAG" \
+                  --jq '.body // empty' > "$gen_notes" || true
+              fi
+              if [[ -s "$gen_notes" ]]; then
+                args+=(--generated-notes-file "$gen_notes")
+              fi
             fi
-            printf '| File | SHA256 |\n| --- | --- |\n%s\n' "$table"
-          } > RELEASE_BODY.md
+            python3 scripts/build-release-body.py "${args[@]}"
+          else
+            python3 scripts/build-release-body.py \
+              --dir Output \
+              --out RELEASE_BODY.md
+          fi
 
           cat RELEASE_BODY.md >> "$GITHUB_STEP_SUMMARY"
           cat RELEASE_BODY.md

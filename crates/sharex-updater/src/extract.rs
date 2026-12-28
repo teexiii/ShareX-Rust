@@ -709,8 +709,8 @@ mod tests {
 
     #[test]
     fn the_format_comes_from_the_name_of_the_file() {
-        assert_eq!(ArchiveFormat::from_file_name("ShareX-0.3.0-linux-x64-slot.tar.gz"), Some(ArchiveFormat::TarGz));
-        assert_eq!(ArchiveFormat::from_file_name("ShareX-0.3.0-windows-x64-slot.zip"), Some(ArchiveFormat::Zip));
+        assert_eq!(ArchiveFormat::from_file_name("ShareX-Canary-0.3.0-linux-x64.tar.gz"), Some(ArchiveFormat::TarGz));
+        assert_eq!(ArchiveFormat::from_file_name("ShareX-Canary-0.3.0-windows-x64-portable.zip"), Some(ArchiveFormat::Zip));
         assert_eq!(ArchiveFormat::from_file_name("setup.exe"), None);
     }
 

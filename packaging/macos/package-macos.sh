@@ -77,11 +77,12 @@ trap 'rm -rf "$staging"' EXIT
 if [ -n "$prebuilt_dir" ]; then
   [ -x "$prebuilt_dir/sharex" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex" >&2; exit 1; }
   [ -x "$prebuilt_dir/sharex-trigger" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex-trigger" >&2; exit 1; }
+  [ -x "$prebuilt_dir/sharexcli" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharexcli" >&2; exit 1; }
   [ -x "$prebuilt_dir/sharex-native-messaging-host" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex-native-messaging-host" >&2; exit 1; }
   build_out="$prebuilt_dir"
 else
   echo "Building ShareX $version for $target (profile=dist)..."
-  cargo build --manifest-path "$repo/Cargo.toml" --profile dist --target "$target" -p sharex -p sharex-trigger -p sharex-native-messaging-host --locked
+  cargo build --manifest-path "$repo/Cargo.toml" --profile dist --target "$target" -p sharex -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
   build_out="$repo/target/$target/dist"
 fi
 
@@ -89,8 +90,9 @@ app="$staging/ShareX.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp -a "$build_out/sharex" "$app/Contents/MacOS/sharex"
 cp -a "$build_out/sharex-trigger" "$app/Contents/MacOS/sharex-trigger"
+cp -a "$build_out/sharexcli" "$app/Contents/MacOS/sharexcli"
 cp -a "$build_out/sharex-native-messaging-host" "$app/Contents/MacOS/sharex-native-messaging-host"
-chmod +x "$app/Contents/MacOS/sharex" "$app/Contents/MacOS/sharex-trigger" "$app/Contents/MacOS/sharex-native-messaging-host"
+chmod +x "$app/Contents/MacOS/sharex" "$app/Contents/MacOS/sharex-trigger" "$app/Contents/MacOS/sharexcli" "$app/Contents/MacOS/sharex-native-messaging-host"
 # ONNX Runtime for OCR and the Background remover, put next to the executables by sharex-onnx's build script. It is
 # signed with the other Mach-O files below. Microsoft ships none for Intel macOS, where OCR reports it missing.
 # Its licence and notices go in Contents/Resources/Licenses.
@@ -167,8 +169,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>com.getsharex.ShareX</string>
-  <key>CFBundleName</key><string>ShareX</string>
-  <key>CFBundleDisplayName</key><string>ShareX</string>
+  <key>CFBundleName</key><string>ShareX Canary</string>
+  <key>CFBundleDisplayName</key><string>ShareX Canary</string>
   <key>CFBundleExecutable</key><string>sharex</string>
   <key>CFBundleIconFile</key><string>ShareX</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -309,7 +311,7 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 
 if command -v hdiutil >/dev/null; then
-  dmg_path="$out/ShareX-$version-macos-$arch.dmg"
+  dmg_path="$out/ShareX-Canary-$version-macos-$arch.dmg"
   mkdir "$staging/dmg"
   cp -R "$app" "$staging/dmg/"
   ln -s /Applications "$staging/dmg/Applications"
@@ -334,7 +336,7 @@ if command -v hdiutil >/dev/null; then
   echo "Disk image: $dmg_path ($signed)"
 fi
 
-zip_path="$out/ShareX-$version-macos-$arch.zip"
+zip_path="$out/ShareX-Canary-$version-macos-$arch.zip"
 rm -f "$zip_path"
 if command -v ditto >/dev/null; then
   ditto -c -k --keepParent "$app" "$zip_path"

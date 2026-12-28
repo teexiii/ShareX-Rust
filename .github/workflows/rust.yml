@@ -1,16 +1,16 @@
 name: Rust
 
-# The repo is public, so standard runners cost nothing and every run covers Linux, Windows and macOS. Pull requests and
-# pushes to develop test only the packages their change can reach (.github/scripts/affected-packages.py); nightly, a run by
-# hand and a pull request labelled `ci:full` test the full workspace.
+# Pull requests and pushes to develop test only the packages their change can reach (.github/scripts/affected-packages.py),
+# on Linux and Windows. Nightly, a run by hand and a pull request labelled `ci:full` test the full workspace, on macOS too:
+# label a pull request that changes macOS code.
 on:
   push:
     branches: [develop]
-    paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/licenses/**", "scripts/legacy.rev", "scripts/fetch-legacy.sh", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh", "scripts/build-release-manifest.py", "scripts/test-build-release-manifest.py", "scripts/api-keys-env.ps1"]
+    paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/licenses/**", "scripts/legacy.rev", "scripts/fetch-legacy.sh", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh", "scripts/build-release-manifest.py", "scripts/test-build-release-manifest.py", "scripts/build-release-body.py", "scripts/test-build-release-body.py", "scripts/api-keys-env.ps1"]
   pull_request:
     branches: [develop]
     types: [opened, synchronize, reopened, labeled]
-    paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/licenses/**", "scripts/legacy.rev", "scripts/fetch-legacy.sh", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh", "scripts/build-release-manifest.py", "scripts/test-build-release-manifest.py", "scripts/api-keys-env.ps1"]
+    paths: ["crates/**", "benchmarking/**", "Cargo.toml", "Cargo.lock", "CHANGELOG.md", ".github/workflows/rust.yml", ".github/scripts/**", "scripts/third-party-notices.py", "packaging/licenses/**", "scripts/legacy.rev", "scripts/fetch-legacy.sh", "docs/rust/DIFFERENCES.md", "scripts/check-differences.sh", "scripts/build-release-manifest.py", "scripts/test-build-release-manifest.py", "scripts/build-release-body.py", "scripts/test-build-release-body.py", "scripts/api-keys-env.ps1"]
   schedule:
     # 15:00 UTC is 01:00 in Brisbane. Skipped when nothing Rust changed in the last day.
     - cron: "0 15 * * *"
@@ -60,7 +60,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        # Pushes and ordinary pull requests skip macOS: GitHub often has no Mac runner free, and the job then waits 15
+        # minutes and fails the run. The nightly run, a run by hand and a pull request labelled `ci:full` include it.
+        os: >-
+          ${{ fromJSON((github.event_name == 'push' ||
+          (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:full')))
+          && '["ubuntu-24.04", "windows-latest"]'
+          || '["ubuntu-24.04", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,6 +147,10 @@ jobs:
       - name: Test the release manifest generator
         if: runner.os == 'Linux'
         run: python3 -m unittest scripts/test-build-release-manifest.py
+      # The release workflow writes RELEASE_BODY.md from CHANGELOG.md with this script; its tests guard the format.
+      - name: Test the release body generator
+        if: runner.os == 'Linux'
+        run: python3 -m unittest scripts/test-build-release-body.py
 
       # `cargo test` builds libs, test binaries and binaries; `--lib --tests --bins` skips compiling examples that have no tests.
       # `--no-fail-fast` runs every test binary even after one fails, so one red test doesn't hide the others (#1738);

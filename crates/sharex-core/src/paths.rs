@@ -904,7 +904,82 @@ fn detect_in(args: &[String], env: &DetectEnv) -> PersonalPathStartup {
     }
 }
 
+/// The folder ShareX Canary keeps its settings in, inside the local data folder (`~/.local/share` on Linux).
+const APP_SETTINGS_FOLDER_NAME: &str = "sharex-canary";
+
+fn has_sandbox_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let Some(rest) = a
+            .strip_prefix("--")
+            .or_else(|| a.strip_prefix('-'))
+            .or_else(|| a.strip_prefix('/'))
+        else {
+            return false;
+        };
+        rest.eq_ignore_ascii_case("sandbox")
+    })
+}
+
+fn has_portable_flag(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let is_long = a.starts_with("--");
+        let Some(rest) = a
+            .strip_prefix("--")
+            .or_else(|| a.strip_prefix('-'))
+            .or_else(|| a.strip_prefix('/'))
+        else {
+            return false;
+        };
+        rest.eq_ignore_ascii_case("portable") || (!is_long && rest.eq_ignore_ascii_case("p"))
+    })
+}
+
 impl AppPaths {
+    /// Where ShareX Canary keeps `ApplicationConfig.json`, the uploader settings, the routes, the secrets, the SFTP
+    /// host keys, and `History.db`:
+    /// - With `-sandbox` / `--sandbox` / `/sandbox`, a process-local temp folder (`sharex-canary-sandbox-<pid>`).
+    /// - In portable mode (`-portable` / `--portable` / `/portable` / `-p` / `/p`, or a `Portable` file beside
+    ///   the executable/launcher), `<portable_base_folder>/ShareX`.
+    /// - Otherwise (installed), `sharex-canary` in the local data folder (fallback home dir or `.`).
+    ///
+    /// Both the app and `sharexcli` take it from here, so that they cannot read different files.
+    pub fn app_settings(args: &[String]) -> Self {
+        Self::app_settings_in(args, dirs::data_local_dir())
+    }
+
+    /// [`Self::app_settings`] with the local data folder given (uses [`portable_base_folder`] for portable lookup).
+    pub fn app_settings_in(args: &[String], data_local_dir: Option<PathBuf>) -> Self {
+        Self::app_settings_with_base(args, data_local_dir, &portable_base_folder())
+    }
+
+    /// [`Self::app_settings`] with both the local data folder and portable base folder given.
+    pub fn app_settings_with_base(
+        args: &[String],
+        data_local_dir: Option<PathBuf>,
+        application_folder: &Path,
+    ) -> Self {
+        if has_sandbox_flag(args) {
+            let personal_folder =
+                std::env::temp_dir().join(format!("{APP_SETTINGS_FOLDER_NAME}-sandbox-{}", std::process::id()));
+            return Self { personal_folder, portable: false, sandbox: true };
+        }
+        let portable_file = absolute_path_from(application_folder, "Portable");
+        if has_portable_flag(args) || portable_file.is_file() {
+            let personal_folder = absolute_path_from(application_folder, "ShareX");
+            return Self { personal_folder, portable: true, sandbox: false };
+        }
+        let personal_folder = data_local_dir
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(APP_SETTINGS_FOLDER_NAME);
+        Self { personal_folder, portable: false, sandbox: false }
+    }
+
+    /// Where ShareX Canary remembers the SFTP host keys it trusted, in [`Self::app_settings`]. None in the sandbox.
+    pub fn app_known_hosts_file(&self) -> Option<PathBuf> {
+        (!self.sandbox).then(|| self.personal_folder.join("known_hosts"))
+    }
+
     /// Detects the personal folder like [`AppPaths::detect_startup`], and logs the errors instead of returning
     /// them.
     pub fn detect(args: &[String]) -> Self {
@@ -1017,6 +1092,11 @@ impl AppPaths {
     /// mode, which writes nothing: an SFTP upload is then refused rather than trusting a key it cannot remember.
     pub fn sftp_known_hosts_file(&self) -> Option<PathBuf> {
         (!self.sandbox).then(|| self.personal_folder.join("SftpKnownHosts"))
+    }
+
+    /// Where the Audio editor keeps what it records. None in sandbox mode, which keeps nothing.
+    pub fn audio_recordings_folder(&self) -> Option<PathBuf> {
+        (!self.sandbox).then(|| self.personal_folder.join("AudioEditor").join("Recordings"))
     }
 
     pub fn history_file(&self) -> PathBuf {
@@ -1221,6 +1301,14 @@ mod tests {
         assert_eq!(paths.sftp_known_hosts_file(), Some(PathBuf::from("/p/SftpKnownHosts")));
         paths.sandbox = true;
         assert_eq!(paths.sftp_known_hosts_file(), None);
+    }
+
+    #[test]
+    fn audio_recordings_are_in_the_personal_folder_and_not_kept_in_the_sandbox() {
+        let mut paths = AppPaths { personal_folder: PathBuf::from("/p"), portable: false, sandbox: false };
+        assert_eq!(paths.audio_recordings_folder(), Some(PathBuf::from("/p/AudioEditor/Recordings")));
+        paths.sandbox = true;
+        assert_eq!(paths.audio_recordings_folder(), None);
     }
 
     /// The fake folder table for the scanner tests: three names matched with `eq_ignore_ascii_case`,
@@ -2292,5 +2380,83 @@ mod tests {
         );
         assert!(!is_access_blocked(&Error::from(ErrorKind::AlreadyExists)));
         assert!(!is_access_blocked(&Error::other("x")));
+    }
+
+    #[test]
+    fn app_settings_isolates_portable_and_respects_sandbox_precedence() {
+        let dir = temp_dir("app-settings");
+        let base = dir.join("launcher");
+        let local = dir.join("local");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Installed default: <data_local_dir>/sharex-canary
+        let installed = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(installed.personal_folder, local.join(APP_SETTINGS_FOLDER_NAME));
+        assert!(!installed.portable);
+        assert!(!installed.sandbox);
+
+        // Bare positional words never trigger portable or sandbox.
+        let bare = AppPaths::app_settings_with_base(
+            &["portable".into(), "p".into(), "sandbox".into()],
+            Some(local.clone()),
+            &base,
+        );
+        assert_eq!(bare.personal_folder, local.join(APP_SETTINGS_FOLDER_NAME));
+        assert!(!bare.portable);
+        assert!(!bare.sandbox);
+
+        // `--p` is not a valid flag form.
+        let double_dash_p = AppPaths::app_settings_with_base(&["--p".into()], Some(local.clone()), &base);
+        assert_eq!(double_dash_p.personal_folder, local.join(APP_SETTINGS_FOLDER_NAME));
+        assert!(!double_dash_p.portable);
+
+        // A `Portable` directory is ignored; only a file triggers portable mode.
+        std::fs::create_dir(base.join("Portable")).unwrap();
+        let with_dir = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(with_dir.personal_folder, local.join(APP_SETTINGS_FOLDER_NAME));
+        assert!(!with_dir.portable);
+        std::fs::remove_dir(base.join("Portable")).unwrap();
+
+        // All valid portable CLI flags select <base>/ShareX.
+        for flag in ["-portable", "--portable", "/portable", "-p", "/p", "-PORTABLE", "-P"] {
+            let p = AppPaths::app_settings_with_base(&[flag.into()], Some(local.clone()), &base);
+            assert_eq!(p.personal_folder, base.join("ShareX"), "flag={flag}");
+            assert!(p.portable, "flag={flag}");
+            assert!(!p.sandbox, "flag={flag}");
+        }
+
+        // A `Portable` marker file triggers portable mode without any CLI flag.
+        std::fs::write(base.join("Portable"), b"").unwrap();
+        let marker = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(marker.personal_folder, base.join("ShareX"));
+        assert!(marker.portable);
+        assert!(!marker.sandbox);
+
+        // `-sandbox` / `--sandbox` / `/sandbox` always override both flag and marker file.
+        for flag in ["-sandbox", "--sandbox", "/sandbox", "-SANDBOX"] {
+            let s = AppPaths::app_settings_with_base(
+                &[flag.into(), "-portable".into()],
+                Some(local.clone()),
+                &base,
+            );
+            assert!(s.sandbox, "flag={flag}");
+            assert!(!s.portable, "flag={flag}");
+            assert!(s.personal_folder.starts_with(std::env::temp_dir()));
+            assert!(s.personal_folder.to_string_lossy().contains("sharex-canary-sandbox-"));
+        }
+
+        // `app_settings_in` anchors portable mode to the launcher base when SHAREX_LAUNCHER_PATH is set.
+        let _guard = ENVIRONMENT.lock().unwrap_or_else(|error| error.into_inner());
+        let launcher_file = base.join(LAUNCHER_FILE_NAME);
+        std::fs::write(&launcher_file, b"launcher").unwrap();
+        unsafe {
+            std::env::set_var(LAUNCHER_PATH_ENV, &launcher_file);
+        }
+        let via_launcher = AppPaths::app_settings_in(&[], Some(local.clone()));
+        unsafe {
+            std::env::remove_var(LAUNCHER_PATH_ENV);
+        }
+        assert_eq!(via_launcher.personal_folder, base.join("ShareX"));
+        assert!(via_launcher.portable);
     }
 }

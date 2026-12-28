@@ -16,10 +16,40 @@ use anyhow::anyhow;
 #[cfg(windows)]
 mod signature;
 
+static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
+static VERSION: OnceLock<String> = OnceLock::new();
+
+/// ONNX Runtime's version when it is loaded already. Loads nothing.
+pub fn loaded_version() -> Option<String> {
+    VERSION.get().cloned()
+}
+
+/// Whether the library that [`environment`] would load is there.
+pub fn library_present() -> bool {
+    library_path().is_file()
+}
+
+/// What the loaded library at `path` calls itself (`1.24.4`). Its build information does not name the version.
+fn version_of_loaded(path: &Path) -> Option<String> {
+    /// The start of ONNX Runtime's `OrtApiBase`.
+    #[repr(C)]
+    struct ApiBase {
+        get_api: *const std::ffi::c_void,
+        get_version_string: unsafe extern "system" fn() -> *const std::ffi::c_char,
+    }
+    // SAFETY: the library is the one already loaded, so this runs none of its initialisers again; `OrtGetApiBase` and
+    // `GetVersionString` give static data, and the string is NUL-terminated.
+    unsafe {
+        let library = libloading::Library::new(path).ok()?;
+        let base = library.get::<unsafe extern "system" fn() -> *const ApiBase>(b"OrtGetApiBase\0").ok()?();
+        let version = base.as_ref()?.get_version_string;
+        Some(std::ffi::CStr::from_ptr(version()).to_string_lossy().into_owned())
+    }
+}
+
 /// The process's ONNX Runtime environment, built on first use. Built under a lock, so two first callers cannot race;
 /// a failed load or build is tried again next time.
 pub fn environment() -> anyhow::Result<&'static ort::environment::Environment> {
-    static ENVIRONMENT: OnceLock<ort::environment::Environment> = OnceLock::new();
     static INIT: Mutex<()> = Mutex::new(());
     if let Some(environment) = ENVIRONMENT.get() {
         return Ok(environment);
@@ -42,6 +72,9 @@ pub fn environment() -> anyhow::Result<&'static ort::environment::Environment> {
     // and every session is built on the environment it returns, so that never happens.
     let builder = ort::init_from(&path).map_err(|e| anyhow!("ONNX Runtime could not be loaded: {e}"))?;
     let environment = builder.with_name("ShareX").build()?;
+    if let Some(version) = version_of_loaded(&path) {
+        let _ = VERSION.set(version);
+    }
     Ok(ENVIRONMENT.get_or_init(|| environment))
 }
 
@@ -113,6 +146,7 @@ mod tests {
     #[test]
     fn every_caller_gets_the_same_environment() {
         let first = super::environment().unwrap() as *const _;
+        assert!(super::loaded_version().is_some_and(|v| v.starts_with("1.")), "{:?}", super::loaded_version());
         let second = std::thread::spawn(|| super::environment().unwrap() as *const _ as usize).join().unwrap();
         assert_eq!(first as usize, second);
     }

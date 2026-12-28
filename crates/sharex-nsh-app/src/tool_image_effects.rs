@@ -216,6 +216,37 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
         }
     };
 
+    let last_presets_rev = signal(tools.image_effects_presets_rev.get_untracked());
+
+    let reload_if_stale = move || {
+        let cur_presets_rev = tools.image_effects_presets_rev.get_untracked();
+        if cur_presets_rev == last_presets_rev.get_untracked() {
+            return false;
+        }
+        last_presets_rev.set(cur_presets_rev);
+        let cfg = crate::store_settings::load_app_config();
+        let img_cfg = cfg.default_task_settings.image();
+        let mut presets = img_cfg.image_effect_presets;
+        if presets.is_empty() {
+            presets = fx::default_presets();
+        }
+        if presets.is_empty() {
+            presets.push(ImageEffectPreset::default());
+        }
+        let sel = (img_cfg.selected_image_effect_preset.max(0) as usize)
+            .min(presets.len() - 1);
+        let eff = (!presets[sel].effects.is_empty()).then_some(0);
+        state.set(EffectsState {
+            presets,
+            selected_preset: Some(sel),
+            selected_effect: eff,
+        });
+        open_gradient_prop.set(None);
+        validation_error.set(String::new());
+        refresh_preview();
+        true
+    };
+
     tool_window(
         "image-effects-window",
         dynamic_title,
@@ -225,18 +256,29 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
         580.0,
         tools.image_effects_open,
         move || {
-            persist_presets();
+            // Never overwrite externally imported presets with a stale in-memory snapshot.
+            if !reload_if_stale() {
+                persist_presets();
+            }
         },
         move || {
-            let _ = tools.image_effects_rev.get();
-            if let Some(init_img) = tools.image_effects_initial_image.get_untracked() {
-                tools.image_effects_initial_image.set(None);
-                source_img.set(init_img);
-                refresh_preview();
-            } else if preview_img.with_untracked(|p| p.is_none()) {
-                refresh_preview();
-            }
+            // Keep presets/preview live when the browser or CLI imports while this window stays open.
+            effect(move || {
+                let _ = tools.image_effects_presets_rev.get();
+                reload_if_stale();
+            });
+            effect(move || {
+                let _ = tools.image_effects_rev.get();
+                if let Some(init_img) = tools.image_effects_initial_image.get_untracked() {
+                    tools.image_effects_initial_image.set(None);
+                    source_img.set(init_img);
+                    refresh_preview();
+                } else if preview_img.with_untracked(|p| p.is_none()) {
+                    refresh_preview();
+                }
+            });
 
+            dynamic(move || {
             let st = state.get();
             let has_preset = st.selected_preset.is_some();
             let has_effect = st.effect().is_some();
@@ -747,6 +789,81 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                 ))
                 .child(tool_btn(
                     t,
+                    Some(i::FOLDER_OPEN),
+                    tr(s::ImageEffectsWindow_Import_package),
+                    ActionVariant::Secondary,
+                    || true,
+                    move || {
+                        let task_owner = store
+                            .app_owner
+                            .filter(nsh_core::element::Owner::is_live)
+                            .unwrap_or_else(nsh_core::element::Owner::current);
+                        task_owner.run(|| {
+                            let picked = crate::file_dialog_compat::pick_paths(
+                                crate::file_dialog_compat::OpenDialog::files()
+                                    .filter(FileFilter::new(
+                                        tr(s::ImageEffectPackagerWindow_File_type),
+                                        ["sxie"],
+                                    ))
+                                    .title(tr(s::ImageEffectsWindow_Import_package).to_owned()),
+                            );
+                            spawn(async move {
+                                if let Ok(Some(paths)) = picked.await
+                                    && let Some(path) = paths.into_iter().next()
+                                {
+                                    let eff_dir = crate::image_effects_browser::effects_folder();
+                                    let mut outcome = Err("Import did not run.".to_owned());
+                                    state.update(|m| {
+                                        outcome = crate::image_effects_browser::import_sxie_file(
+                                            &path,
+                                            &mut m.presets,
+                                            &eff_dir,
+                                            crate::image_effects_browser::DuplicatePolicy::AddUnique,
+                                        );
+                                        if let Ok(
+                                            crate::image_effects_browser::ImportOutcome::Added { index, .. }
+                                            | crate::image_effects_browser::ImportOutcome::AlreadyLoaded { index, .. },
+                                        ) = &outcome
+                                        {
+                                            m.select_preset(*index);
+                                        }
+                                    });
+                                    match outcome {
+                                        Ok(crate::image_effects_browser::ImportOutcome::Added { name, .. })
+                                        | Ok(crate::image_effects_browser::ImportOutcome::AlreadyLoaded { name, .. }) => {
+                                            open_gradient_prop.set(None);
+                                            validation_error.set(String::new());
+                                            persist_presets();
+                                            refresh_preview();
+                                            status.set(
+                                                tr(s::ImageEffectsWindow_Imported_preset)
+                                                    .replace("{0}", &name),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            status.set(
+                                                tr(s::ImageEffectsWindow_Import_failed)
+                                                    .replace("{0}", &err),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    },
+                ))
+                .child(tool_btn(
+                    t,
+                    Some(i::SEARCH),
+                    tr(s::ImageEffectsWindow_Browse_effects),
+                    ActionVariant::Secondary,
+                    || true,
+                    move || {
+                        tools.image_effects_browser_open.set(true);
+                    },
+                ))
+                .child(tool_btn(
+                    t,
                     Some(i::PACKAGE),
                     tr(s::ImageEffectsWindow_Package_preset),
                     ActionVariant::Secondary,
@@ -817,7 +934,9 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                     ActionVariant::Primary,
                     || true,
                     move || {
-                        persist_presets();
+                        if !reload_if_stale() {
+                            persist_presets();
+                        }
                         tools.image_effects_open.set(false);
                     },
                 ))
@@ -828,7 +947,9 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                     ActionVariant::Secondary,
                     || true,
                     move || {
-                        persist_presets();
+                        if !reload_if_stale() {
+                            persist_presets();
+                        }
                         tools.image_effects_open.set(false);
                     },
                 ));
@@ -850,6 +971,7 @@ pub(crate) fn image_effects_window(store: AppStore) -> impl IntoElement {
                 .child(caption(t, move || status.get()))
                 .child(bottom_bar)
                 .into_element()
+            })
         },
     )
 }

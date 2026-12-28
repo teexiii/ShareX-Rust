@@ -853,6 +853,8 @@ impl Default for TaskSettingsCapture {
 pub struct RegionCaptureOptions {
     pub quick_capture: bool,
     pub multi_region_mode: bool,
+    #[serde(rename = "UseOmaSnap")]
+    pub use_omasnap: bool,
     pub detect_windows: bool,
     pub detect_controls: bool,
     pub active_monitor_mode: bool,
@@ -892,6 +894,7 @@ impl Default for RegionCaptureOptions {
         Self {
             quick_capture: true,
             multi_region_mode: false,
+            use_omasnap: false,
             detect_windows: true,
             detect_controls: true,
             active_monitor_mode: false,
@@ -1016,8 +1019,8 @@ impl Default for TaskSettingsUpload {
         Self {
             use_custom_time_zone: false,
             custom_time_zone: TimeZone::utc(),
-            name_format_pattern: "%ra{10}".into(),
-            name_format_pattern_active_window: "%pn_%ra{10}".into(),
+            name_format_pattern: "%y%mo%dT%h%mi_%ra{10}".into(),
+            name_format_pattern_active_window: "%y%mo%dT%h%mi_%pn_%ra{10}".into(),
             file_upload_use_name_pattern: false,
             file_upload_replace_problematic_characters: false,
             url_regex_replace: false,
@@ -1239,11 +1242,14 @@ pub struct OcrOptions {
 }
 
 impl OcrOptions {
+    /// Default URL for the Google Translate OCR service link.
+    pub const GOOGLE_TRANSLATE_URL: &str = "https://translate.google.com/?sl=auto&tl=en&text={0}&op=translate";
+
     /// `OCROptions.DefaultServiceLinks`, named in the current language.
     pub fn default_service_links() -> Vec<OcrServiceLink> {
         use sharex_l10n::{tools as t, tr};
         vec![
-            OcrServiceLink::new(tr(t::OCROptions_Google_Translate), "https://translate.google.com/?sl=auto&tl=en&text={0}&op=translate"),
+            OcrServiceLink::new(tr(t::OCROptions_Google_Translate), Self::GOOGLE_TRANSLATE_URL),
             OcrServiceLink::new(tr(t::OCROptions_Google_Search), "https://www.google.com/search?q={0}"),
             OcrServiceLink::new(tr(t::OCROptions_Google_Images), "https://www.google.com/search?q={0}&tbm=isch"),
             OcrServiceLink::new(tr(t::OCROptions_Bing), "https://www.bing.com/search?q={0}"),
@@ -2180,6 +2186,17 @@ mod image_capture_tools_tests {
     }
 
     #[test]
+    fn region_capture_use_omasnap_defaults_false_and_round_trips() {
+        assert!(!RegionCaptureOptions::default().use_omasnap);
+        let rc: RegionCaptureOptions = serde_json::from_value(serde_json::json!({ "UseOmaSnap": true })).unwrap();
+        assert!(rc.use_omasnap);
+        assert!(!rc.other.contains_key("UseOmaSnap"));
+        assert_eq!(serde_json::to_value(&rc).unwrap()["UseOmaSnap"], true);
+        let missing: RegionCaptureOptions = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!missing.use_omasnap);
+    }
+
+    #[test]
     fn scrolling_capture_options_read_and_write_sharex_json() {
         let d = ScrollingCaptureOptions::default();
         assert_eq!((d.start_delay, d.scroll_delay, d.scroll_amount), (300, 300, 2));
@@ -2302,6 +2319,7 @@ mod image_capture_tools_tests {
         let defaults = OcrOptions::default();
         assert!(defaults.separate_paragraphs && !defaults.single_line && !defaults.silent);
         assert_eq!(defaults.service_links.len(), 6);
+        assert_eq!(defaults.service_links[0].name, "Open text in: Google Translate");
         assert_eq!(defaults.service_links[1].url, "https://www.google.com/search?q={0}");
 
         let json = r#"{"OCROptions":{"SingleLine":true,"Silent":true,"ServiceLinks":[{"Name":"Mine","Url":"https://example.com/?q={0}"}],"SelectedServiceLink":0,"WindowState":{"Location":"10, 20","Size":"900, 600","IsMaximized":true},"ResultPanelWidth":380.0}}"#;
@@ -2338,5 +2356,25 @@ mod image_capture_tools_tests {
         for secret in ["sk-openai-secret", "AIza-gemini-secret", "sk-or-secret"] {
             assert!(!dbg.contains(secret), "leaked {secret} in {dbg}");
         }
+    }
+
+    #[test]
+    fn default_name_format_patterns_match_xerahs() {
+        let upload = TaskSettingsUpload::default();
+        assert_eq!(upload.name_format_pattern, "%y%mo%dT%h%mi_%ra{10}");
+        assert_eq!(upload.name_format_pattern_active_window, "%y%mo%dT%h%mi_%pn_%ra{10}");
+
+        let now = chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 12, 22, 12, 5, 30)
+            .single()
+            .unwrap();
+        let mut p = crate::name_parser::NameParser::new(crate::name_parser::NameParserType::FileName);
+        p.process_name = Some("firefox".into());
+        let plain = p.parse_at(&upload.name_format_pattern, now);
+        assert!(plain.starts_with("20261222T1205_"), "got {plain}");
+        assert_eq!(plain.len(), "20261222T1205_".len() + 10);
+
+        let win = p.parse_at(&upload.name_format_pattern_active_window, now);
+        assert!(win.starts_with("20261222T1205_firefox_"), "got {win}");
+        assert_eq!(win.len(), "20261222T1205_firefox_".len() + 10);
     }
 }

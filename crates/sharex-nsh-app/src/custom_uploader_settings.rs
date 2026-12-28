@@ -4,6 +4,8 @@
 //! Request with Method/URL/Parameters/Headers + `{}` syntax tokens, Body with Arguments/FileFormName
 //! or Request data Beautify/Minify, Response URLs + Test URL syntax dialog, and Test runner).
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,7 +13,7 @@ use std::{
 
 use nsh_base::{button, input};
 use nsh_core::{
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    file_dialog::FileFilter,
     geometry::px,
     prelude::*,
 };
@@ -31,7 +33,7 @@ use sharex_uploaders::{
 use crate::{
     settings_task::{hint_text, text_box},
     store::AppStore,
-    store_settings::{LocalSlot, headless, job_proxy, load_app_config, load_uploaders, save_uploaders},
+    store_settings::{LocalSlot, headless, job_proxy, load_app_config},
 };
 
 const LOGO_PNG: &[u8] = include_bytes!("../assets/ShareX_Logo.png");
@@ -458,7 +460,7 @@ impl CustomUi {
             snap = Some(cfg.clone());
         });
         if let Some(cfg) = snap {
-            save_uploaders(&cfg);
+            self.store.save_destination_uploaders(cfg);
         }
     }
 
@@ -1913,7 +1915,7 @@ fn render_modals(t: ShareXTheme, ui: CustomUi) -> impl IntoElement {
 /// Full Custom uploader settings view (`MainView::CustomUploaderSettings`).
 pub(crate) fn custom_uploader_settings_view(store: AppStore) -> impl IntoElement {
     let t = store.theme;
-    let ui = CustomUi::new(store, load_uploaders());
+    let ui = CustomUi::new(store, store.destination_uploaders());
 
     let header = section_heading(t, tr(m::CustomUploaderSettingsWindow_Title));
 

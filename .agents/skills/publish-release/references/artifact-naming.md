@@ -1,6 +1,6 @@
 # ShareX Release Artifact Naming & Payload Reference
 
-Release assets follow the naming conventions of `ShareX/ShareX` (`.github/workflows/build.yml` and `.github/workflows/platform.yml`) so downstream scripts, package managers, and update checks see identical file names.
+Release assets use a consistent `ShareX-Canary-<version>-<os>-<arch>` prefix across Windows, macOS, and Linux (`windows-`, `macos-`, `linux-`).
 
 - **Tag:** `vX.Y.Z`
 - **GitHub Release Title:** `ShareX X.Y.Z`
@@ -11,10 +11,10 @@ Release assets follow the naming conventions of `ShareX/ShareX` (`.github/workfl
 
 | Artifact | Purpose |
 | --- | --- |
-| `ShareX-X.Y.Z-setup-x64.exe` | Windows x64 installer |
-| `ShareX-X.Y.Z-portable-x64.zip` | Windows x64 portable archive |
-| `ShareX-X.Y.Z-setup-arm64.exe` | Windows ARM64 installer |
-| `ShareX-X.Y.Z-portable-arm64.zip` | Windows ARM64 portable archive |
+| `ShareX-Canary-X.Y.Z-windows-x64-setup.exe` | Windows x64 installer |
+| `ShareX-Canary-X.Y.Z-windows-x64-portable.zip` | Windows x64 portable archive |
+| `ShareX-Canary-X.Y.Z-windows-arm64-setup.exe` | Windows ARM64 installer |
+| `ShareX-Canary-X.Y.Z-windows-arm64-portable.zip` | Windows ARM64 portable archive |
 
 Optional store/dev channel assets (matching `ShareX/ShareX` `build.yml`):
 - `ShareX-X.Y.Z-debug-x64.zip`, `ShareX-X.Y.Z-debug-arm64.zip`
@@ -26,23 +26,23 @@ Optional store/dev channel assets (matching `ShareX/ShareX` `build.yml`):
 
 | Artifact | Purpose |
 | --- | --- |
-| `ShareX-X.Y.Z-macos-arm64.dmg` | macOS Apple Silicon disk image |
-| `ShareX-X.Y.Z-macos-arm64.zip` | macOS Apple Silicon `.app` archive |
+| `ShareX-Canary-X.Y.Z-macos-arm64.dmg` | macOS Apple Silicon disk image |
+| `ShareX-Canary-X.Y.Z-macos-arm64.zip` | macOS Apple Silicon `.app` archive |
 
-Intel macOS (`ShareX-X.Y.Z-macos-x64.dmg` / `.zip`) is deferred: Microsoft's ONNX Runtime NuGet package, which `sharex-onnx`'s build ships next to the executables, has no Intel macOS library.
+Intel macOS (`ShareX-Canary-X.Y.Z-macos-x64.dmg` / `.zip`) is deferred: Microsoft's ONNX Runtime NuGet package, which `sharex-onnx`'s build ships next to the executables, has no Intel macOS library.
 
 ### Linux
 
 | Artifact | Purpose |
 | --- | --- |
-| `ShareX-X.Y.Z-linux-x64.tar.gz` | Linux x64 tarball |
-| `ShareX-X.Y.Z-linux-x64.deb` | Debian/Ubuntu x64 package |
-| `ShareX-X.Y.Z-linux-x64.rpm` | Fedora/RHEL x64 package |
-| `ShareX-X.Y.Z-linux-x64.AppImage` | Linux x64 AppImage |
-| `ShareX-X.Y.Z-linux-arm64.tar.gz` | Linux ARM64 tarball |
-| `ShareX-X.Y.Z-linux-arm64.deb` | Debian/Ubuntu ARM64 package |
-| `ShareX-X.Y.Z-linux-arm64.rpm` | Fedora/RHEL ARM64 package |
-| `ShareX-X.Y.Z-linux-arm64.AppImage` | Linux ARM64 AppImage |
+| `ShareX-Canary-X.Y.Z-linux-x64.tar.gz` | Linux x64 tarball |
+| `ShareX-Canary-X.Y.Z-linux-x64.deb` | Debian/Ubuntu x64 package |
+| `ShareX-Canary-X.Y.Z-linux-x64.rpm` | Fedora/RHEL x64 package |
+| `ShareX-Canary-X.Y.Z-linux-x64.AppImage` | Linux x64 AppImage |
+| `ShareX-Canary-X.Y.Z-linux-arm64.tar.gz` | Linux ARM64 tarball |
+| `ShareX-Canary-X.Y.Z-linux-arm64.deb` | Debian/Ubuntu ARM64 package |
+| `ShareX-Canary-X.Y.Z-linux-arm64.rpm` | Fedora/RHEL ARM64 package |
+| `ShareX-Canary-X.Y.Z-linux-arm64.AppImage` | Linux ARM64 AppImage |
 
 Optional when RPM signing is enabled:
 - `RPM-GPG-KEY-ShareX.asc`
@@ -53,24 +53,29 @@ Per `docs/rust/DEVELOPMENT.md`, a packaged Rust release folder ships:
 
 - `sharex` (`sharex.exe` on Windows)
 - `sharex-trigger` (`sharex-trigger.exe` on Windows)
+- `sharexcli` (`sharexcli.exe` on Windows)
 - `sharex-native-messaging-host` (`sharex-native-messaging-host.exe` on Windows)
 - `host-manifest-chrome.json` and `host-manifest-firefox.json` (copied by `sharex-native-messaging-host/build.rs` on Windows)
 - `ShareX_File_Icon.ico` (copied by `sharex/build.rs` on Windows)
 - `Models/` (`PP-OCRv6_small_det` and `PP-OCRv6_small_rec`, copied by `sharex-ocr/build.rs`)
 - `DirectML.dll` on Windows (copied by `ort` for the Background remover's GPU device)
-- `Portable` (empty marker file at the root of `ShareX-X.Y.Z-portable-<arch>.zip` so ShareX stores settings in `ShareX/` beside the executable)
+- `Portable` (empty marker file at the root of `ShareX-Canary-X.Y.Z-windows-<arch>-portable.zip` so ShareX stores settings in `ShareX/` beside the executable)
 
 ## GitHub Release Body Format
 
-Matching `ShareX/ShareX` `build.yml`:
+Built by `scripts/build-release-body.py` from the matching version section in root `CHANGELOG.md` (falling back to GitHub's generated release notes if a tag has no `CHANGELOG.md` entry yet), matching the `v0.4.1` release format. Never link to the C# ShareX changelog on `getsharex.com/changelog`.
 
 ```markdown
-**Changelog:** https://getsharex.com/changelog#vX.Y.Z
+### Highlights
+
+- **Feature or fix:** Plain-language summary of what changed in this release.
+
+### Checksums (SHA-256)
 
 | File | SHA256 |
 | --- | --- |
-| ShareX-X.Y.Z-linux-arm64.AppImage | `<sha256>` |
-| ShareX-X.Y.Z-portable-x64.zip | `<sha256>` |
+| ShareX-Canary-X.Y.Z-linux-arm64.AppImage | `<sha256>` |
+| ShareX-Canary-X.Y.Z-windows-x64-portable.zip | `<sha256>` |
 ...
 ```
 
@@ -87,11 +92,11 @@ if ($LASTEXITCODE -eq 0) { throw "Tag vX.Y.Z already exists locally." }
 git ls-remote --exit-code --tags origin "refs/tags/vX.Y.Z" | Out-Null
 if ($LASTEXITCODE -eq 0) { throw "Tag vX.Y.Z already exists on origin." }
 
-# 3. After updating ../sharex.github.io/changelog.md and Cargo.toml + Cargo.lock:
+# 3. After updating CHANGELOG.md and Cargo.toml + Cargo.lock:
 cargo test --workspace --lib --tests --bins --locked --profile ci
-cargo check --release -p sharex -p sharex-trigger -p sharex-native-messaging-host --locked
+cargo check --release -p sharex -p sharex-launcher -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
 python3 scripts/third-party-notices.py --check
-git add Cargo.toml Cargo.lock
+git add CHANGELOG.md Cargo.toml Cargo.lock
 git commit -m "chore(release): vX.Y.Z"
 git push origin HEAD
 git tag -a "vX.Y.Z" -m "Release vX.Y.Z"
@@ -102,5 +107,9 @@ gh run list --repo ShareX/ShareX-Canary --limit 10 --json databaseId,workflowNam
 Start-Sleep -Seconds 120
 gh run view <run-id> --repo ShareX/ShareX-Canary --json status,conclusion,jobs,url
 gh release view "vX.Y.Z" --repo ShareX/ShareX-Canary --json url,isDraft,isPrerelease,assets,body
-gh release edit "vX.Y.Z" --repo ShareX/ShareX-Canary --draft=false --prerelease --latest=false
+# Stable tag (for a -rc, -alpha or -beta tag use: --draft=false --prerelease --latest=false)
+gh release edit "vX.Y.Z" --repo ShareX/ShareX-Canary --draft=false --prerelease=false --latest
+
+# 5. After a stable release only (not a pre-release): fast-forward main to the tag. Never force it.
+git push origin "vX.Y.Z^{commit}:refs/heads/main"
 ```

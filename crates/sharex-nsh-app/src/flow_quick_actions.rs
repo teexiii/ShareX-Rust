@@ -1,6 +1,8 @@
 //! Quick task menu & editor, Actions toolbar & editor, Pin to screen & options,
 //! Print options dialog, Migration report, and Icon pack prompt (#2009).
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -13,7 +15,7 @@ use nsh_core::{
         desktop::{MenuItem, popup_menu, popup_menu_at, window as app_window},
         image as nsh_image, scroll,
     },
-    file_dialog::OpenDialog,
+    
     geometry::{px, size},
     prelude::*,
 };
@@ -112,6 +114,8 @@ pub fn hotkey_icon(job: HotkeyType) -> &'static str {
         ImageWatermark => i::STAMP,
         ImageThumbnailer => i::IMAGE_THUMBNAILER,
         VideoConverter => i::VIDEO_CONVERTER,
+        VideoEditor => i::FILM,
+        AudioEditor => i::AUDIO,
         VideoTrimmer => i::SCISSORS,
         AnimatedGifTrimmer => i::SCISSORS_FRAME,
         VideoThumbnailer => i::CLAPPERBOARD,
@@ -1698,7 +1702,7 @@ pub fn pin_from_file_dialog(store: AppStore) {
             .filter(pin_image_filter())
             .title(tr(t_l10n::PinToScreenStartupWindow_Select_image)),
     );
-    spawn(async move {
+    store.spawn_on_app_owner(async move {
         if let Ok(Some(paths)) = picked.await
             && let Some(p) = paths.into_iter().next()
         {
@@ -1794,7 +1798,7 @@ pub fn pin_startup_window(store: AppStore) -> impl IntoElement {
                                         .filter(pin_image_filter())
                                         .title(tr(t_l10n::PinToScreenStartupWindow_Select_image)),
                                 );
-                                spawn(async move {
+                                store.spawn_on_app_owner(async move {
                                     if let Ok(Some(paths)) = picked.await
                                         && let Some(p) = paths.into_iter().next()
                                     {

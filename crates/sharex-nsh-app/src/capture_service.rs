@@ -4,42 +4,67 @@ use anyhow::{Context, Result};
 use chrono::Local;
 use image::RgbaImage;
 use sharex_capture::{PixelRect, Screenshot};
-use sharex_history::{History, HistoryItem};
-use std::borrow::Cow;
+use sharex_core::paths::AppPaths;
+use sharex_history::{History, HistoryItem, HistoryPage, HistoryPageQuery};
 use std::path::PathBuf;
 
-/// Returns ShareX Canary's screenshots folder (`~/Pictures/ShareX-Canary/YYYY-MM`).
+/// Returns the resolved [`AppPaths`] for this process (`-sandbox` > `-portable`/`-p` or `Portable` file > local data dir).
+pub(crate) fn process_app_settings() -> &'static AppPaths {
+    static SETTINGS: std::sync::OnceLock<AppPaths> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(|| {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        AppPaths::app_settings(&args)
+    })
+}
+
+fn screenshots_dir_for(settings: &AppPaths) -> PathBuf {
+    let base = if settings.portable {
+        settings.personal_folder.join("Screenshots")
+    } else {
+        dirs::picture_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ShareX-Canary")
+    };
+    base.join(Local::now().format("%Y-%m").to_string())
+}
+
+/// Returns ShareX Canary's screenshots folder (`~/Pictures/ShareX-Canary/YYYY-MM`, or
+/// `<portable_personal_folder>/Screenshots/YYYY-MM` in portable mode).
 pub fn screenshots_dir() -> PathBuf {
-    let base = dirs::picture_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("ShareX-Canary")
-        .join(Local::now().format("%Y-%m").to_string())
+    screenshots_dir_for(process_app_settings())
 }
 
-/// Returns ShareX Canary's history SQLite path (`~/.local/share/sharex-canary/History.db`).
+pub(crate) fn history_is_sandboxed() -> bool {
+    process_app_settings().sandbox
+}
+
+#[cfg(test)]
+fn history_db_path_for(args: &[String], data_local_dir: Option<PathBuf>) -> PathBuf {
+    AppPaths::app_settings_in(args, data_local_dir).history_file()
+}
+
+/// Returns ShareX Canary's history SQLite path (`<settings_dir>/History.db`):
+/// `~/.local/share/sharex-canary/History.db` when installed, `<portable_base>/ShareX/History.db`
+/// in portable mode, or a process-local temp folder in sandbox mode.
 pub fn history_db_path() -> PathBuf {
-    let base = dirs::data_local_dir()
-        .or_else(dirs::home_dir)
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("sharex-canary").join("History.db")
+    process_app_settings().history_file()
 }
 
-/// Loads recent history items from a specific SQLite `path` (most recent first),
-/// returning any open or read error instead of silently falling back to an empty list.
-pub fn load_history_from(path: &std::path::Path, limit: usize) -> Result<Vec<HistoryItem>, String> {
-    let store = History::open(path).map_err(|e| e.to_string())?;
-    let mut items = store.load().map_err(|e| e.to_string())?;
-    items.reverse();
-    items.truncate(limit);
-    Ok(items)
+pub fn query_history_at(
+    path: &std::path::Path,
+    query: &HistoryPageQuery,
+) -> Result<HistoryPage, String> {
+    History::open(path)
+        .and_then(|history| history.query_page(query))
+        .map_err(|error| error.to_string())
 }
 
-/// Loads recent history items from `History.db` (most recent first), returning `(path, error)`
-/// when the database cannot be opened or read.
-pub fn load_history_checked(limit: usize) -> Result<Vec<HistoryItem>, (PathBuf, String)> {
-    let path = history_db_path();
-    load_history_from(&path, limit).map_err(|e| (path, e))
+pub fn query_history_page(
+    path: PathBuf,
+    query: &HistoryPageQuery,
+) -> Result<HistoryPage, (PathBuf, String)> {
+    query_history_at(&path, query).map_err(|error| (path, error))
 }
 
 /// Captures the full virtual screen, including the cursor when `include_cursor` is true.
@@ -79,7 +104,7 @@ pub fn finalize_capture_in_dir(
     copy_clipboard: bool,
     save_file: bool,
     custom_dir: Option<&std::path::Path>,
-) -> Result<(Option<PathBuf>, String)> {
+) -> Result<(Option<PathBuf>, String, Option<HistoryItem>)> {
     let timestamp = Local::now().format("%Y%m%d_%H%M%S_%3f");
     let file_name = format!("ShareX_{label_prefix}_{timestamp}.png");
     let mut saved_path = None;
@@ -94,42 +119,35 @@ pub fn finalize_capture_in_dir(
         saved_path = Some(path);
     }
 
-    if copy_clipboard {
-        let mut clipboard = arboard::Clipboard::new().context("failed to open clipboard")?;
-        let data = arboard::ImageData {
-            width: image.width() as usize,
-            height: image.height() as usize,
-            bytes: Cow::Borrowed(image.as_raw()),
-        };
-        clipboard.set_image(data).context("failed to copy image to clipboard")?;
+    if copy_clipboard && !crate::store_settings::headless() {
+        sharex_core::clipboard::copy_image(image).context("failed to copy image to clipboard")?;
     }
 
-    if let Some(ref path) = saved_path {
-        let db_path = history_db_path();
-        if let Some(parent) = db_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut store) = History::open(&db_path) {
-            let mut item = HistoryItem {
-                id: 0,
-                file_name: file_name.clone(),
-                file_path: path.to_string_lossy().into_owned(),
-                date_time: Some(sharex_history::now()),
-                kind: "Image".to_owned(),
-                ..HistoryItem::default()
-            };
-            let _ = store.append(std::slice::from_mut(&mut item));
-        }
-    }
-
-    Ok((saved_path, file_name))
+    let item = saved_path
+        .as_deref()
+        .and_then(|path| append_history_item(path, &file_name));
+    Ok((saved_path, file_name, item))
 }
 
-/// Toggles the Favorite tag on `id` in `History.db`.
-pub fn set_history_favorite(item: &HistoryItem) {
-    let db_path = history_db_path();
-    if let Ok(mut store) = History::open(&db_path) {
-        let _ = store.edit(item);
+pub fn append_history_item(path: &std::path::Path, file_name: &str) -> Option<HistoryItem> {
+    if crate::store_settings::headless() || history_is_sandboxed() {
+        return None;
+    }
+    let mut item = HistoryItem {
+        file_name: file_name.to_owned(),
+        file_path: path.to_string_lossy().into_owned(),
+        date_time: Some(sharex_history::now()),
+        kind: "Image".to_owned(),
+        ..Default::default()
+    };
+    match History::open(&history_db_path())
+        .and_then(|mut history| history.append(std::slice::from_mut(&mut item)))
+    {
+        Ok(()) => Some(item),
+        Err(error) => {
+            log::warn!("could not record capture in history: {error}");
+            None
+        }
     }
 }
 
@@ -142,40 +160,6 @@ pub fn load_rgba_image(path: &std::path::Path) -> Result<RgbaImage> {
         .decode()
         .with_context(|| format!("decoding {}", path.display()))?;
     Ok(dyn_img.into_rgba8())
-}
-
-/// Deletes `id` from `History.db`.
-pub fn delete_history_item(id: i64) {
-    let db_path = history_db_path();
-    if let Ok(mut store) = History::open(&db_path) {
-        let _ = store.delete(&[id]);
-    }
-}
-
-/// Appends new imported items to `History.db`, returning them with assigned row IDs.
-pub fn append_history_items(items: &mut [HistoryItem]) {
-    let db_path = history_db_path();
-    if let Some(parent) = db_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut store) = History::open(&db_path) {
-        let _ = store.append(items);
-    }
-}
-
-/// Deletes `ids` from `History.db` (and optionally removes their files on disk).
-pub fn delete_history_items_with_files(ids: &[i64], paths: &[String], delete_files: bool) {
-    if delete_files {
-        for p in paths {
-            if !p.trim().is_empty() {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-    let db_path = history_db_path();
-    if let Ok(mut store) = History::open(&db_path) {
-        let _ = store.delete(ids);
-    }
 }
 
 #[cfg(test)]
@@ -193,7 +177,8 @@ mod tests {
         let db = dir.join("History.db");
         std::fs::write(&db, b"not a valid sqlite database file").unwrap();
 
-        let err = load_history_from(&db, 50).expect_err("corrupted DB must return an error");
+        let err = query_history_at(&db, &HistoryPageQuery::default())
+            .expect_err("corrupted DB must return an error");
         assert!(!err.is_empty());
         let (title, body) = sharex_nsh_history::history_read_error_notice(&db, &err);
         assert!(title.contains(sharex_l10n::tr(sharex_l10n::history::HistoryManager_Error)));
@@ -201,5 +186,71 @@ mod tests {
         assert!(body.contains(&err));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_app_keeps_its_files_in_the_folder_sharexcli_reads() {
+        let local = Some(PathBuf::from("/tmp/sharex-live-data-dir-test"));
+        for args in [Vec::new(), vec!["-portable".to_owned()]] {
+            let shared = AppPaths::app_settings_in(&args, local.clone());
+            assert_eq!(history_db_path_for(&args, local.clone()).parent(), Some(shared.personal_folder.as_path()));
+        }
+    }
+
+    #[test]
+    fn portable_and_sandbox_settings_isolate_history_and_screenshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "sharex-nsh-portable-paths-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let base = dir.join("app");
+        let local = dir.join("local");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let installed = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(installed.history_file(), local.join("sharex-canary").join("History.db"));
+        assert!(!installed.portable);
+
+        let via_flag = AppPaths::app_settings_with_base(&["-portable".to_owned()], Some(local.clone()), &base);
+        assert_eq!(via_flag.history_file(), base.join("ShareX").join("History.db"));
+        assert!(via_flag.portable);
+        assert_eq!(
+            screenshots_dir_for(&via_flag),
+            base.join("ShareX")
+                .join("Screenshots")
+                .join(Local::now().format("%Y-%m").to_string())
+        );
+
+        std::fs::write(base.join("Portable"), b"").unwrap();
+        let via_marker = AppPaths::app_settings_with_base(&[], Some(local.clone()), &base);
+        assert_eq!(via_marker.history_file(), base.join("ShareX").join("History.db"));
+        assert!(via_marker.portable);
+
+        let sandboxed = AppPaths::app_settings_with_base(&["-sandbox".to_owned()], Some(local.clone()), &base);
+        assert!(sandboxed.sandbox);
+        assert!(!sandboxed.portable);
+        assert!(sandboxed.history_file().starts_with(std::env::temp_dir()));
+        assert!(sandboxed.history_file().to_string_lossy().contains("sharex-canary-sandbox-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sandbox_flag_isolates_history_db_path_from_live_data_dir() {
+        let live_local = PathBuf::from("/tmp/sharex-live-data-dir-test");
+        let normal = history_db_path_for(&[], Some(live_local.clone()));
+        let expected_normal = AppPaths::app_settings_in(&[], Some(live_local.clone())).history_file();
+        assert_eq!(normal, expected_normal);
+
+        let sandboxed = history_db_path_for(&["-sandbox".to_owned()], Some(live_local.clone()));
+        assert_ne!(sandboxed, normal);
+        assert!(sandboxed.starts_with(std::env::temp_dir()));
+        assert!(
+            sandboxed
+                .to_string_lossy()
+                .contains("sharex-canary-sandbox-")
+        );
+        assert!(sandboxed.ends_with("History.db"));
     }
 }

@@ -2,7 +2,7 @@
 //! ShareX changes in the settings it has just loaded, for the `DisableUpload` policy and for settings an older ShareX
 //! saved.
 
-use super::{ApplicationConfig, HotkeysConfig, ScrollingCaptureOptions, TaskSettings, SHAREX_VERSION};
+use super::{ApplicationConfig, HotkeysConfig, OcrOptions, ScrollingCaptureOptions, TaskSettings, SHAREX_VERSION};
 use crate::enums::{AfterCaptureTasks, UpdateChannel};
 use std::cmp::Ordering;
 
@@ -19,6 +19,48 @@ pub fn is_upgrade_from(saved_version: &str, version: &str) -> bool {
     !saved_version.is_empty() && compare_version(saved_version, SHAREX_VERSION).is_lt() && compare_version(saved_version, version).is_le()
 }
 
+/// Previous default `OCROptions_Google_Translate` labels across all shipped locales.
+const OLD_GOOGLE_TRANSLATE_LABELS: &[&str] = &[
+    "ترجمة Google",
+    "Překladač Google",
+    "Google Translate",
+    "Google Übersetzer",
+    "Traductor de Google",
+    "مترجم Google",
+    "Google Traduction",
+    "Google תרגום",
+    "Google अनुवाद",
+    "Google Fordító",
+    "Google Terjemahan",
+    "Google Traduttore",
+    "Google 翻訳",
+    "Google 번역",
+    "Google Vertalen",
+    "Tłumacz Google",
+    "Google Tradutor",
+    "Traducere Google",
+    "Google Переводчик",
+    "Google Översätt",
+    "Google แปลภาษา",
+    "Google Çeviri",
+    "Google Перекладач",
+    "Google Dịch",
+    "Google 翻译",
+];
+
+/// Renames a saved default Google Translate OCR service link when its URL matches
+/// [`OcrOptions::GOOGLE_TRANSLATE_URL`] and its name is one of the previous default labels.
+/// Leaves custom names, custom URLs, ordering, and selection untouched.
+pub fn upgrade_ocr_service_links(task: &mut TaskSettings) {
+    let Some(capture) = task.capture_settings.as_mut() else { return };
+    let new_label = sharex_l10n::tr(sharex_l10n::tools::OCROptions_Google_Translate);
+    for link in &mut capture.ocr_options.service_links {
+        if link.url == OcrOptions::GOOGLE_TRANSLATE_URL && OLD_GOOGLE_TRANSLATE_LABELS.contains(&link.name.as_str()) {
+            link.name = new_label.to_owned();
+        }
+    }
+}
+
 /// `ApplicationConfigBackwardCompatibilityTasks`. `upload_disabled` is the `DisableUpload` system policy
 /// (`SystemOptions.DisableUpload`); the upgrades follow the settings' own `ApplicationVersion`.
 pub fn application_config(config: &mut ApplicationConfig, upload_disabled: bool) {
@@ -33,6 +75,7 @@ pub fn application_config(config: &mut ApplicationConfig, upload_disabled: bool)
     if is_upgrade_from(&saved, "16.0.2") && config.other_bool("CheckPreReleaseUpdates", false) {
         config.update_channel = UpdateChannel::PreRelease;
     }
+    upgrade_ocr_service_links(&mut config.default_task_settings);
 }
 
 /// `HotkeysConfigBackwardCompatibilityTasks`, for settings whose application settings were saved by
@@ -45,6 +88,7 @@ pub fn hotkeys_config(hotkeys: &mut HotkeysConfig, application_version: &str, up
         if is_upgrade_from(application_version, "15.0.1") {
             upgrade_capture_from_15_0_1(task);
         }
+        upgrade_ocr_service_links(task);
     }
 }
 
@@ -142,5 +186,50 @@ mod tests {
         hotkeys_config(&mut hotkeys, SHAREX_VERSION, true);
         assert_eq!(config.default_task_settings.after_capture_job, AfterCaptureTasks::CopyImageToClipboard);
         assert_eq!(hotkeys.hotkeys[0].task_settings.after_capture_job, AfterCaptureTasks::CopyImageToClipboard);
+    }
+
+    #[test]
+    fn old_google_translate_ocr_link_is_renamed_without_touching_custom_links() {
+        use crate::settings::OcrServiceLink;
+
+        let new_label = sharex_l10n::tr(sharex_l10n::tools::OCROptions_Google_Translate);
+        let mut capture = TaskSettingsCapture::default();
+        capture.ocr_options.service_links = vec![
+            OcrServiceLink::new("Bing", "https://www.bing.com/search?q={0}"),
+            OcrServiceLink::new("Google Translate", OcrOptions::GOOGLE_TRANSLATE_URL),
+            OcrServiceLink::new("Google Traduction", OcrOptions::GOOGLE_TRANSLATE_URL),
+            OcrServiceLink::new("My Translator", OcrOptions::GOOGLE_TRANSLATE_URL),
+            OcrServiceLink::new("Google Translate", "https://example.com/?text={0}"),
+        ];
+        capture.ocr_options.selected_service_link = 2;
+
+        let mut config = ApplicationConfig { application_version: SHAREX_VERSION.into(), ..Default::default() };
+        config.default_task_settings.capture_settings = Some(capture.clone());
+        application_config(&mut config, false);
+        let upgraded = &config.default_task_settings.capture_settings.as_ref().unwrap().ocr_options;
+        assert_eq!(upgraded.selected_service_link, 2);
+        assert_eq!(
+            upgraded.service_links,
+            [
+                OcrServiceLink::new("Bing", "https://www.bing.com/search?q={0}"),
+                OcrServiceLink::new(new_label, OcrOptions::GOOGLE_TRANSLATE_URL),
+                OcrServiceLink::new(new_label, OcrOptions::GOOGLE_TRANSLATE_URL),
+                OcrServiceLink::new("My Translator", OcrOptions::GOOGLE_TRANSLATE_URL),
+                OcrServiceLink::new("Google Translate", "https://example.com/?text={0}"),
+            ]
+        );
+
+        let mut hotkey = HotkeySettings::default();
+        hotkey.task_settings.capture_settings = Some(capture);
+        let mut hotkeys = HotkeysConfig { hotkeys: vec![hotkey], ..Default::default() };
+        hotkeys_config(&mut hotkeys, SHAREX_VERSION, false);
+        let hk_links = &hotkeys.hotkeys[0].task_settings.capture_settings.as_ref().unwrap().ocr_options.service_links;
+        assert_eq!(hk_links[1].name, new_label);
+        assert_eq!(hk_links[3].name, "My Translator");
+        assert_eq!(hk_links[4].name, "Google Translate");
+
+        let mut without_capture = TaskSettings { capture_settings: None, ..Default::default() };
+        upgrade_ocr_service_links(&mut without_capture);
+        assert!(without_capture.capture_settings.is_none());
     }
 }

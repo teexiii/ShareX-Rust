@@ -749,14 +749,24 @@ fn safe_local_folder_path(path: &str) -> Option<PathBuf> {
     safe_local_path(path, true)
 }
 
-/// `ImageEffectPathHelpers.IsPathInFolder`: whether `path` is `folder` or inside it, both made safe local paths first
-/// and compared ignoring case.
+/// `ImageEffectPathHelpers.IsPathInFolder`: whether `path` is `folder` or inside it, both made safe local paths first.
+/// Compares exact path components (only normalizing Windows drive-letter case) so case-sensitive volumes on any OS
+/// never match a sibling directory that differs only in letter case.
 pub(crate) fn is_path_in_folder(path: &str, folder: &str) -> bool {
     let (Some(full), Some(folder)) = (safe_local_path(path, false), safe_local_path(folder, true)) else {
         return false;
     };
-    let trim = |p: &FsPath| p.to_string_lossy().trim_end_matches(['/', '\\']).to_lowercase();
-    let (full, folder) = (trim(&full), trim(&folder));
+    let normalize_key = |p: &FsPath| {
+        let mut s = p.to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
+        if cfg!(windows) {
+            let b = s.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_uppercase() && b[1] == b':' {
+                s.replace_range(..1, &(b[0].to_ascii_lowercase() as char).to_string());
+            }
+        }
+        s
+    };
+    let (full, folder) = (normalize_key(&full), normalize_key(&folder));
     full == folder || full.starts_with(&format!("{folder}{}", std::path::MAIN_SEPARATOR))
 }
 
@@ -864,10 +874,10 @@ fn normalize(path: &FsPath) -> PathBuf {
 fn has_link(path: &FsPath, is_folder: bool) -> bool {
     let is_link = |p: &FsPath| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
     let start = if is_folder { Some(path) } else { path.parent() };
-    if start.is_some_and(|dir| dir.ancestors().any(|a| a.is_dir() && is_link(a))) {
+    if start.is_some_and(|dir| dir.ancestors().any(is_link)) {
         return true;
     }
-    !is_folder && path.is_file() && is_link(path)
+    !is_folder && is_link(path)
 }
 
 /// `SkiaImageHelpers.LoadImage`: the decoded image, turned as its EXIF orientation says when

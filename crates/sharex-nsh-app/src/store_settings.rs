@@ -173,7 +173,12 @@ pub(crate) fn load_app_config() -> ApplicationConfig {
         return ApplicationConfig::default();
     }
     match config_dir() {
-        Some(dir) => sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None),
+        Some(dir) => {
+            let mut cfg: ApplicationConfig =
+                sharex_core::settings::load(&dir.join("ApplicationConfig.json"), None);
+            sharex_core::settings::compat::upgrade_ocr_service_links(&mut cfg.default_task_settings);
+            cfg
+        }
         None => ApplicationConfig::default(),
     }
 }
@@ -187,6 +192,7 @@ pub(crate) fn update_app_config(edit: impl FnOnce(&mut ApplicationConfig)) {
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("ApplicationConfig.json");
     let mut cfg: ApplicationConfig = sharex_core::settings::load(&path, None);
+    sharex_core::settings::compat::upgrade_ocr_service_links(&mut cfg.default_task_settings);
     edit(&mut cfg);
     let _ = sharex_core::settings::save(&cfg, &path, None);
 }

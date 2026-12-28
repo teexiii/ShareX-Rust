@@ -1,11 +1,12 @@
 # Platforms
 
-Windows, Linux and macOS are all first-class targets. CI (`.github/workflows/rust.yml`) builds and tests on all three systems
-for every pull request and push to `rust`, and the whole workspace nightly. Status:
+Windows, Linux and macOS are all first-class targets. CI (`.github/workflows/rust.yml`) builds and tests on Linux and Windows
+for every pull request and push to `develop`, and the whole workspace on all three systems nightly and for pull requests
+labelled `ci:full` (use it for macOS changes). Status:
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
-| Builds and unit tests | Local; CI on every pull request | Local; CI on every pull request | Local (macOS 27.0.1 arm64, 5 Dec 2026: `cargo test --workspace` 3809 passed, 0 failed); CI on every pull request |
+| Builds and unit tests | Local; CI on every pull request | Local; CI on every pull request | Local (macOS 27.0.1 arm64, 5 Dec 2026: `cargo test --workspace` 3809 passed, 0 failed); CI nightly and on pull requests labelled `ci:full` |
 | Image Editor checked against Avalonia ShareX | Yes (100% scaling) | In part (Hyprland, 125%) | Not yet |
 | Region Capture checked | Yes (single monitor, 100% scaling) | Not yet | Not yet |
 | Multi-monitor / mixed DPI checked | Not yet | Not yet | Not yet |
@@ -16,7 +17,7 @@ for every pull request and push to `rust`, and the whole workspace nightly. Stat
 | --- | --- | --- | --- |
 | UI font | Segoe UI | Inter | Inter |
 | Screen capture | xcap (DXGI) | xcap (CoreGraphics; monitor positions in points, scaled by the largest scale factor) | xcap (X11; Wayland through the XDG desktop portal), and on Wayland compositors with `wlr-screencopy` (Hyprland, Sway, river, labwc, Wayfire) each output is grabbed directly instead (`sharex-capture/src/sys/linux/wayland/wlr_screencopy.rs`), with xcap's monitor list; Hyprland also gives the pointer position at capture time over its IPC socket |
-| Window detection | `windows-sys`: EnumWindows, DWM frame bounds, client areas, child controls, cloaked and tool windows skipped (`sharex-capture/src/sys/windows/window_list.rs`) | xcap window list | xcap window list on X11. Wayland does not expose windows, except through a compositor's own interface: on Hyprland its IPC socket gives the windows on screen, the active window and every window for Capture > Window (`sys/linux/wayland/hyprland_ipc.rs`); other compositors list none |
+| Window detection | `windows-sys`: EnumWindows, DWM frame bounds, client areas, child controls, cloaked and tool windows skipped (`sharex-capture/src/sys/windows/window_list.rs`) | xcap window list | xcap window list on X11. Wayland does not expose windows, except through a compositor's own interface: on Hyprland its IPC socket gives the windows on screen, the active window and every window for Capture > Window (`sys/linux/wayland/hyprland_ipc.rs`), and on KDE Plasma 6 a KWin script and the window runner give the same over D-Bus (`sys/linux/wayland/kwin_windows.rs`); other compositors list only Xwayland windows |
 | Region Capture windows | GPUI fullscreen windows (frameless popups covering the monitor exactly) | Borderless topmost windows over each display (fullscreen would open a new Space) | Borderless topmost windows over each display |
 | Pointer position at start | `GetCursorPos` | First mouse move | First mouse move |
 | Console | GUI subsystem; attaches to the parent console for logs | — | — |

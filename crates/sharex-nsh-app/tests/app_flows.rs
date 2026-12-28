@@ -5,15 +5,18 @@ use nsh_testing::Headless;
 
 fn start() -> Headless {
     sharex_nsh_app::set_headless_for_tests(true);
-    let mut app = Headless::start(EngineConfig::new(Root::of::<sharex_nsh_app::App>())).unwrap();
+    let mut app = Headless::start(EngineConfig::new(sharex_nsh_app::root())).unwrap();
     app.wait_for("ShareX Canary").unwrap();
     app
 }
 
 #[test]
 fn captures_fullscreen_from_start_screen_and_populates_task_list() {
+    use sharex_l10n::{helpers as hl, tr};
+
     let mut app = start();
-    app.press("role:button[Capture Fullscreen (Shift+Print)]").unwrap();
+    app.press(&format!("role:button[{}]", tr(hl::HotkeyType_PrintScreen)))
+        .unwrap();
     app.wait_for("Fullscreen Capture #1").unwrap();
 }
 
@@ -27,14 +30,83 @@ fn opens_after_capture_flyout_and_toggles_flags() {
 
 #[test]
 fn toggles_theme_and_opens_settings_and_about_preview() {
+    use sharex_l10n::{main as m, tr};
+
     let mut app = start_wide();
     app.press("role:button[Dark]").unwrap();
     app.wait_for("Light").unwrap();
     app.press("role:button[Application settings...]").unwrap();
-    app.wait_for(sharex_l10n::tr(sharex_l10n::main::ApplicationSettingsWindow_Application)).unwrap();
+    app.wait_for(tr(m::ApplicationSettingsWindow_Application)).unwrap();
     app.press("role:button[About...]").unwrap();
-    app.wait_for("Preview restart effect").unwrap();
-    app.press("role:button[Preview restart effect]").unwrap();
+    app.wait_for("id:about-panel").unwrap();
+    app.wait_for(tr(m::AboutWindow_Team)).unwrap();
+    app.wait_for(tr(m::AboutWindow_Links)).unwrap();
+    app.wait_for("text:https://getsharex.com").unwrap();
+    app.wait_for("text:https://github.com/Jaex").unwrap();
+    app.wait_for("text:https://github.com/McoreD").unwrap();
+    app.wait_for("text:https://apps.microsoft.com/detail/9nblggh4z1sp").unwrap();
+    app.wait_for(tr(m::AboutWindow_UpToDate)).unwrap();
+    assert!(!app.shows(tr(m::AboutWindow_PreviewUpdateEffect)));
+    // Debug flyout preview still plays the GPU restart sweep directly over the inline About panel.
+    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Debug))).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::AboutWindow_PreviewUpdateEffect))).unwrap();
+    app.wait_for("id:update-beam-overlay").unwrap();
+}
+
+#[test]
+fn about_window_shows_restart_to_update_when_staged_and_triggers_sweep() {
+    use nsh_core::geometry::{Points, Size};
+    use sharex_l10n::{main as m, tr};
+
+    sharex_nsh_app::set_headless_for_tests(true);
+    let mut config = EngineConfig::new(
+        Root::of::<sharex_nsh_app::AppWithStagedUpdateForTests>()
+            .capabilities(sharex_nsh_app::app_capabilities()),
+    );
+    config.viewport = Size::new(Points(1280.0), Points(820.0));
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("ShareX Canary").unwrap();
+    app.press("role:button[About...]").unwrap();
+    app.wait_for("id:about-panel").unwrap();
+    let restart_label = tr(m::AboutWindow_RestartToUpdate);
+    app.wait_for(restart_label).unwrap();
+    app.press(&format!("id:about-panel >> role:button[{restart_label}]")).unwrap();
+    app.wait_for("id:update-beam-overlay").unwrap();
+    app.wait_for("id:about-panel").unwrap();
+}
+
+#[test]
+fn header_bar_shows_chrome_style_restart_to_update_pill_without_opening_about() {
+    use nsh_core::geometry::{Points, Size};
+    use sharex_l10n::{main as m, tr};
+
+    sharex_nsh_app::set_headless_for_tests(true);
+    let mut config = EngineConfig::new(
+        Root::of::<sharex_nsh_app::AppWithStagedUpdateForTests>()
+            .capabilities(sharex_nsh_app::app_capabilities()),
+    );
+    config.viewport = Size::new(Points(960.0), Points(620.0));
+    config.environment.os = nsh_core::platform::Os::Linux;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("ShareX Canary").unwrap();
+
+    // Without opening About, the Chrome-style pill is immediately visible in the header bar
+    // and stays within the 960x620 viewport.
+    app.wait_for("id:header-update-btn").unwrap();
+    app.wait_for(tr(m::AboutWindow_RestartToUpdate)).unwrap();
+    let bounds = app
+        .screen()
+        .layout("id:header-update-btn")
+        .unwrap()
+        .expect("header update pill should have layout")
+        .bounds;
+    assert!(
+        bounds.origin.x.0 >= 0.0 && bounds.origin.x.0 + bounds.size.width.0 <= 960.0 + 1.0,
+        "header update pill overflowed viewport: {bounds:?}"
+    );
+
+    app.press("id:header-update-btn").unwrap();
     app.wait_for("id:update-beam-overlay").unwrap();
 }
 
@@ -71,14 +143,41 @@ fn opens_image_resizer_and_system_video_tools() {
 
 #[test]
 fn destinations_show_display_names_and_store_the_pick() {
-    let mut app = start();
+    use sharex_l10n::{main as m, tr};
+
+    let mut app = start_wide();
+    let image_header = |name| tr(m::TaskSettingsForm_UpdateUploaderMenuNames_Image_uploader___0_)
+        .replace("{0}", name);
+    let not_configured = tr(m::HotkeySettingsWindow_NotConfigured);
+
     app.press("role:button[Destinations]").unwrap();
-    app.wait_for("Text uploader: Pastebin").unwrap();
-    app.press("role:button[Text uploader: Pastebin]").unwrap();
-    // Display names, not enum names ("Gist", "Paste_ee").
-    app.wait_for("Paste.ee").unwrap();
-    app.press("role:button[GitHub Gist]").unwrap();
-    app.wait_for("Text uploader: GitHub Gist").unwrap();
+    app.press(&format!("role:button[{}]", image_header(not_configured))).unwrap();
+    let add = tr(m::DestinationWorkspace_AddDestination);
+    assert!(!app.shows("role:button[Imgur]"));
+    assert!(!app.shows("role:button[File uploader]"));
+    app.press(&format!("role:button[{add}]")).unwrap();
+    app.wait_for(tr(m::DestinationWorkspace_EmptyTitle)).unwrap();
+
+    app.press(&format!("role:button[{add}]")).unwrap();
+    app.wait_for(tr(m::DestinationCatalog_Title)).unwrap();
+    app.type_text(&format!("text:{}", tr(m::DestinationCatalog_SearchPlaceholder)), "Amazon S3").unwrap();
+    app.press(&format!("role:button[{}]", tr(m::DestinationCatalog_Add))).unwrap();
+    app.wait_for(tr(m::DestinationWorkspace_AssignedFileTypes)).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::DestinationRoutesWindow_Duplicate))).unwrap();
+    app.wait_for("Amazon S3 (copy)").unwrap();
+
+    app.press("role:button[Destinations]").unwrap();
+    app.wait_for(&image_header(not_configured)).unwrap();
+    assert!(!app.shows("role:button[Imgur]"));
+    assert!(!app.shows("role:button[File uploader]"));
+    app.press("id:destinations-flyout >> role:button[Amazon S3 (copy)]").unwrap();
+    app.wait_for(&image_header("Amazon S3 (copy)")).unwrap();
+    app.press("id:destinations-flyout >> role:button[Amazon S3]").unwrap();
+    app.wait_for(&image_header("Amazon S3")).unwrap();
+
+    app.press(&format!("id:destinations-flyout >> role:button[{}]", tr(m::MainMenuBuilder_DestinationSettings))).unwrap();
+    app.press("role:button[Destinations]").unwrap();
+    app.wait_for(&image_header("Amazon S3")).unwrap();
 }
 
 #[test]
@@ -93,7 +192,7 @@ fn workflows_list_the_hotkeys_and_link_to_hotkey_settings() {
 fn start_wide() -> Headless {
     use nsh_core::geometry::{Points, Size};
     sharex_nsh_app::set_headless_for_tests(true);
-    let mut config = EngineConfig::new(Root::of::<sharex_nsh_app::App>());
+    let mut config = EngineConfig::new(sharex_nsh_app::root());
     config.viewport = Size::new(Points(1280.0), Points(820.0));
     // The platform the app runs on here: its raw key path is what a key capture needs.
     config.environment.os = nsh_core::platform::Os::Linux;
@@ -148,7 +247,8 @@ fn hotkey_editor_escape_clears_and_reset_asks_first() {
     app.press("role:button[Not configured]").unwrap();
     app.wait_for("Press a hotkey...").unwrap();
     app.press_key("escape").unwrap();
-    app.wait_for("Not configured").unwrap();
+    app.wait_for("role:button[Not configured]").unwrap();
+    app.settle();
     assert!(!app.shows("Press a hotkey..."));
 
     app.press("role:button[Reset...]").unwrap();
@@ -182,7 +282,14 @@ fn tools_page_uses_translated_tool_names_and_real_inputs() {
 }
 
 fn open_task_settings(app: &mut Headless) {
-    app.press("role:button[Task settings...]").unwrap();
+    use sharex_l10n::{main as m, tr};
+
+    open_app_settings(app);
+    // Collapse Application so task-only tabs like General/Upload/Advanced are unambiguous.
+    app.press(&format!("role:button[{}]", tr(m::ApplicationSettingsWindow_Application)))
+        .unwrap();
+    app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_General)))
+        .unwrap();
     app.wait_for("After capture tasks").unwrap();
 }
 
@@ -254,14 +361,17 @@ fn task_settings_numbers_and_text_are_typed_and_kept() {
     open_task_settings(&mut app);
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_FileNaming))).unwrap();
     app.wait_for(tr(m::TaskSettingsWindow_NamePatterns)).unwrap();
-    app.type_text("text:%ra{10}", "-x").unwrap();
+    app.type_text("text:%y%mo%dT%h%mi_%ra{10}", "-x").unwrap();
     // Another tab and back: the edit is in the working copy, not lost with the view.
     // The nav has a "Capture" button too: the tab comes after it.
     app.press(&format!("role:button[{}] >> nth=1", tr(m::TaskSettingsWindow_Capture))).unwrap();
     app.wait_for(tr(m::TaskSettingsWindow_PreconfiguredRegion)).unwrap();
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_FileNaming))).unwrap();
     app.wait_for(tr(m::TaskSettingsWindow_NamePatterns)).unwrap();
-    assert_eq!(app.screen().input_text("text:%ra{10}-x").unwrap(), Some("%ra{10}-x"));
+    assert_eq!(
+        app.screen().input_text("text:%y%mo%dT%h%mi_%ra{10}-x").unwrap(),
+        Some("%y%mo%dT%h%mi_%ra{10}-x")
+    );
 }
 
 #[test]
@@ -333,11 +443,17 @@ fn open_app_settings(app: &mut Headless) {
     app.wait_for(tr(m::ApplicationSettingsWindow_Application)).unwrap();
 }
 
-/// A page's tab. Some titles are also nav buttons, which come first.
+/// A page's tab. Some titles are also main-sidebar buttons, which come first.
 fn press_app_tab(app: &mut Headless, title: sharex_l10n::Key) {
-    let title = sharex_l10n::tr(title);
-    if app.press(&format!("role:button[{title}] >> nth=1")).is_err() {
-        app.press(&format!("role:button[{title}]")).unwrap();
+    use sharex_l10n::{main as m, tr};
+    let label = tr(title);
+    let in_main_sidebar = label == tr(m::MainMenuBuilder_Capture)
+        || label == tr(m::MainMenuBuilder_Upload)
+        || label == tr(m::MainMenuBuilder_Tools);
+    if in_main_sidebar {
+        app.press(&format!("role:button[{label}] >> nth=1")).unwrap();
+    } else {
+        app.press(&format!("role:button[{label}] >> nth=0")).unwrap();
     }
 }
 
@@ -418,6 +534,23 @@ fn application_settings_pages_show_localized_rows_not_two_switches() {
 }
 
 #[test]
+fn application_settings_shows_default_task_settings_and_shares_search() {
+    use sharex_l10n::{main as m, tr};
+
+    let mut app = start_wide();
+    open_app_settings(&mut app);
+
+    // Default task settings group is expanded by default right under Application.
+    app.wait_for(tr(m::ApplicationSettingsWindow_DefaultTaskSettings)).unwrap();
+    app.wait_for(tr(m::TaskSettingsWindow_RegionCapture)).unwrap();
+
+    // Shared search box filters Default task settings pages and shows matching controls.
+    app.type_text(sharex_nsh_ui::settings_search_placeholder(), "magnifier")
+        .unwrap();
+    app.wait_for(tr(m::TaskSettingsWindow_ShowMagnifierNearCursor)).unwrap();
+}
+
+#[test]
 fn application_settings_rows_hide_and_show_with_their_switches() {
     use sharex_l10n::{main as m, tr};
 
@@ -455,13 +588,19 @@ fn application_settings_text_and_numbers_are_typed_and_kept() {
 
 #[test]
 fn workflows_run_active_window_and_added_tool_jobs() {
-    use sharex_core::{HotkeyType, text::hotkey_type_description};
+    use sharex_core::{HotkeyInfo, HotkeyType, InputKey, text::hotkey_type_description};
 
     let mut app = start_wide();
     app.press("role:button[Workflows]").unwrap();
     let active_win = hotkey_type_description(HotkeyType::ActiveWindow);
     app.wait_for(active_win).unwrap();
-    app.press(&format!("role:button[{active_win} Alt + Print Screen]")).unwrap();
+    let active_win_key = HotkeyInfo {
+        hotkey: InputKey::new(InputKey::PRINT_SCREEN, false, false, true),
+        win: false,
+    }
+    .display();
+    app.press(&format!("role:button[{active_win} {active_win_key}]"))
+        .unwrap();
     app.wait_for("Active Window Capture #1").unwrap();
 
     // Add a hotkey for Color picker and launch it from Workflows.
@@ -476,8 +615,13 @@ fn workflows_run_active_window_and_added_tool_jobs() {
 
     app.press("role:button[Workflows]").unwrap();
     app.wait_for(color_job).unwrap();
-    app.press(&format!("role:button[{color_job}] >> nth=0")).unwrap();
-    app.wait_for(sharex_l10n::tr(sharex_l10n::helpers::ColorPickerWindow_Title)).unwrap();
+    // The flyout and the underlying hotkey settings row both name the job.
+    app.press(&format!("role:button[{color_job}] >> nth=1"))
+        .unwrap();
+    app.wait_for(sharex_l10n::tr(
+        sharex_l10n::helpers::ColorPickerWindow_Title,
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -497,8 +641,11 @@ fn disable_hotkeys_workflow_toggles_hotkey_state() {
 
     app.press("role:button[Workflows]").unwrap();
     app.wait_for(toggle_job).unwrap();
-    app.press(&format!("role:button[{toggle_job}] >> nth=0")).unwrap();
-    app.wait_for(tr(m::TaskHelpers_ToggleHotkeys_Hotkeys_disabled_)).unwrap();
+    // The flyout and the underlying hotkey settings row both name the job.
+    app.press(&format!("role:button[{toggle_job}] >> nth=1"))
+        .unwrap();
+    app.wait_for(tr(m::TaskHelpers_ToggleHotkeys_Hotkeys_disabled_))
+        .unwrap();
 }
 
 /// A page of the task settings window: the nav and the main window share some titles, the page's button is last.
@@ -565,7 +712,10 @@ fn file_naming_previews_the_pattern_and_a_code_menu_adds_variables() {
     // That pattern leaves out the variables of file names only (`%n`, `%t`, `%pn`).
     assert!(!app.shows(&format!("%pn - {}", tr(h::ReplCodeMenuEntry_pn_Process_name_of_active_window))));
     app.press(&format!("role:button[{year}]")).unwrap();
-    assert_eq!(app.screen().input_text("text:%ra{10}%y").unwrap(), Some("%ra{10}%y"));
+    assert_eq!(
+        app.screen().input_text("text:%y%mo%dT%h%mi_%ra{10}%y").unwrap(),
+        Some("%y%mo%dT%h%mi_%ra{10}%y")
+    );
 }
 
 #[test]
@@ -729,7 +879,7 @@ fn application_settings_integration_spacing_backup_and_clipboard_formats() {
     assert!(!app.shows("[%pn]($url)"));
 
     // Settings page shows Export and import card and asks before resetting.
-    press_app_tab(&mut app, m::ApplicationSettingsWindow_Settings);
+    press_app_tab(&mut app, m::ApplicationSettingsWindow_BackupAndReset);
     app.wait_for(tr(m::ApplicationSettingsWindow_ExportAndImport)).unwrap();
     app.press(&format!("role:button[{}]", tr(m::ApplicationSettingsWindow_ResetSettings))).unwrap();
     app.wait_for(&format!(
@@ -770,7 +920,7 @@ fn task_settings_screen_recorder_and_ffmpeg_options_tabs() {
     app.press(&format!("role:button[{}]", tr(sc::FFmpegOptionsWindow_Audio))).unwrap();
     app.wait_for(tr(sc::FFmpegOptionsWindow_Animated_formats_no_audio)).unwrap();
 
-    press_app_tab(&mut app, sc::FFmpegOptionsWindow_Advanced);
+    app.press(&format!("role:button[{}] >> nth=1", tr(sc::FFmpegOptionsWindow_Advanced))).unwrap();
     app.wait_for(tr(sc::FFmpegOptionsWindow_Use_custom_commands)).unwrap();
     app.wait_for(tr(sc::FFmpegOptionsWindow_FFmpeg_command)).unwrap();
     app.press(&format!("role:button[{}]", tr(m::HotkeySettingsWindow_Close))).unwrap();
@@ -966,18 +1116,22 @@ fn main_window_task_bar_columns_views_filters_and_header_controls() {
     app.wait_for(tr(m::MainWindow_ShareXHotkeys)).unwrap();
     app.wait_for(tr(m::MainWindow_HotkeyHint)).unwrap();
 
-    // Header AlwaysOnTop and Maximize/Restore toggles.
-    app.press(&format!("role:button[{}]", tr(m::MainWindow_AlwaysOnTop))).unwrap();
-    app.press(&format!("role:button[{}]", tr(m::MainWindow_Maximize))).unwrap();
-    app.wait_for(tr(m::MainWindow_Restore)).unwrap();
+    // Header omits window-manager controls (AlwaysOnTop, Maximize, Minimize).
+    assert!(!app.shows(&format!("role:button[{}]", tr(m::MainWindow_AlwaysOnTop))));
+    assert!(!app.shows(&format!("role:button[{}]", tr(m::MainWindow_Maximize))));
+    assert!(!app.shows(&format!("role:button[{}]", tr(m::MainWindow_Minimize))));
 
     // Capture populates task area (defaults to Thumbnail view); switch to List view to verify columns.
-    app.press("role:button[Capture Fullscreen (Shift+Print)]").unwrap();
+    app.press(&format!(
+        "role:button[{}]",
+        tr(sharex_l10n::helpers::HotkeyType_PrintScreen)
+    ))
+    .unwrap();
     app.wait_for("Fullscreen Capture #1").unwrap();
     app.press(&format!("role:button[{}]", tr(m::ApplicationSettingsWindow_ListView))).unwrap();
     app.wait_for(tr(m::TaskListView_Filename)).unwrap();
     app.wait_for(tr(m::TaskListView_Status)).unwrap();
-    app.wait_for(tr(m::TaskListView_Progress)).unwrap();
+    app.wait_for(tr(sharex_l10n::history::HistoryWindows_Date)).unwrap();
     app.wait_for(tr(m::TaskListView_URL)).unwrap();
 
     // Filter to Videos hides the image capture and shows No matching tasks; All brings it back.
@@ -995,7 +1149,14 @@ fn main_window_task_bar_columns_views_filters_and_header_controls() {
     // Switch back to Thumbnail view and Clear thumbnail view.
     app.press(&format!("role:button[{}]", tr(m::ApplicationSettingsWindow_ThumbnailView))).unwrap();
     app.wait_for("Fullscreen Capture #1").unwrap();
-    app.press(&format!("role:button[{}]", tr(m::MainWindow_ClearThumbnailView))).unwrap();
+    let clear = format!("role:button[{}]", tr(m::MainWindow_ClearThumbnailView));
+    app.press(&clear).unwrap();
+    app.wait_for(tr(m::MainWindow_ClearViewConfirmation)).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::ApplicationSettingsWindow_Cancel))).unwrap();
+    app.wait_for("Fullscreen Capture #1").unwrap();
+    app.press(&clear).unwrap();
+    app.wait_for(tr(m::MainWindow_ClearViewConfirmation)).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::DestinationRoutesWindow_Clear))).unwrap();
     app.wait_for(tr(m::MainWindow_ShareXHotkeys)).unwrap();
 }
 
@@ -1045,12 +1206,13 @@ fn slice3_debug_log_about_transparent_capture_and_pin_windows() {
     sharex_core::debug_log::write_line("ShareX NSH started");
     let mut app = start_wide();
 
-    // About dialog: Team + Links sections + Close.
+    // Inline About workspace panel: Team + Links sections (no separate OS dialog window).
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_About))).unwrap();
+    app.wait_for("id:about-panel").unwrap();
     app.wait_for(tr(m::AboutWindow_Team)).unwrap();
     app.wait_for(tr(m::AboutWindow_Links)).unwrap();
     app.wait_for(tr(m::AboutWindow_Donate)).unwrap();
-    app.press(&format!("role:button[{}]", tr(sharex_l10n::helpers::OutputBoxWindow_Close))).unwrap();
+    app.wait_for("text:https://getsharex.com").unwrap();
 
     // Debug flyout -> Debug log window + Upload confirmation prompt + Cancel.
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Debug))).unwrap();
@@ -1126,6 +1288,7 @@ fn slice1a_core_image_tool_windows_open_and_operate() {
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Tools))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_OCR))).unwrap();
     app.wait_for(tr(tl::OCRWindow_Copy_all)).unwrap();
+    app.wait_for("Open text in: Google Translate").unwrap();
     app.press(&format!("role:button[{}]", tr(tl::OCRWindow_Edit_services))).unwrap();
     app.wait_for(tr(tl::OCRWindow_Close_after_opening)).unwrap();
 
@@ -1290,11 +1453,20 @@ fn slice3_video_and_gif_tool_windows() {
     app.wait_for(tr(tl::VideoThumbnailerWindow_Create_thumbnails)).unwrap();
     app.wait_for(tr(tl::VideoThumbnailerWindow_Combined_contact_sheet)).unwrap();
 
-    // Video trimmer
+    // Video editor
+    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Tools))).unwrap();
+    app.press(&format!("text:{}", tr(m::MainMenuBuilder_VideoEditor))).unwrap();
+    app.wait_for(tr(sharex_l10n::video_editor::StageEmpty)).unwrap();
+
+    // Audio editor
+    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Tools))).unwrap();
+    app.press(&format!("text:{}", tr(m::MainMenuBuilder_AudioEditor))).unwrap();
+    app.wait_for(tr(sharex_l10n::audio_editor::StartHint)).unwrap();
+
+    // Video trimmer (ported from omacut)
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Tools))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_VideoTrimmer))).unwrap();
-    app.wait_for(tr(tl::VideoTrimmer_Export)).unwrap();
-    app.wait_for(tr(tl::VideoTrimmer_CopyHint)).unwrap();
+    app.wait_for(tr(tl::VideoEditor_OpenAVideo)).unwrap();
 }
 
 #[test]
@@ -1372,41 +1544,85 @@ fn history_and_stats_controls_and_persistence() {
     use sharex_l10n::{history as h, main as m, tr};
 
     let mut app = start_wide();
-
-    // Open History view -> verify toolbar, preview, columns, and Advanced filters.
-    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_History))).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_History)))
+        .unwrap();
     app.wait_for(tr(h::HistoryWindows_Advanced)).unwrap();
-    app.wait_for(tr(h::HistoryWindow_ResetColumns)).unwrap();
-    app.wait_for(tr(h::HistoryWindows_Select_an_item_to_preview)).unwrap();
 
-    // Open Advanced filters bar and check fields.
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Advanced))).unwrap();
-    app.wait_for(tr(h::HistoryWindows_Advanced_filters)).unwrap();
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Advanced)))
+        .unwrap();
+    app.wait_for(tr(h::HistoryWindows_Advanced_filters))
+        .unwrap();
     app.wait_for(tr(h::HistoryWindows_All_types)).unwrap();
     app.wait_for(tr(h::HistoryWindows_All_hosts)).unwrap();
 
-    // Open History Settings modal and toggle preview below list, then close.
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Settings))).unwrap();
-    app.wait_for(tr(h::HistoryWindows_History_settings)).unwrap();
-    app.wait_for(tr(h::HistoryWindows_Show_preview_below_list)).unwrap();
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Done))).unwrap();
+    app.press(&format!(
+        "role:button[{}]",
+        tr(m::ApplicationSettingsWindow_ListView)
+    ))
+    .unwrap();
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Settings)))
+        .unwrap();
+    app.wait_for(tr(h::HistoryWindows_Show_preview_below_list))
+        .unwrap();
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Done)))
+        .unwrap();
 
-    // Open Import folder modal then cancel.
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Import))).unwrap();
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Import)))
+        .unwrap();
     app.wait_for(tr(h::HistoryWindows_Import_folder)).unwrap();
     app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Cancel))).unwrap();
 
-    // Switch to Image History and check Image History settings.
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_ShareX_Image_History))).unwrap();
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Settings))).unwrap();
-    app.wait_for(tr(h::HistoryWindows_Image_history_settings)).unwrap();
-    app.wait_for(tr(h::HistoryWindows_Thumbnail_width)).unwrap();
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Done))).unwrap();
+    for key in [
+        m::ApplicationSettingsWindow_ThumbnailView,
+        m::MainWindow_GridWithPreview,
+    ] {
+        app.press(&format!("role:button[{}]", tr(key))).unwrap();
+        app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Settings)))
+            .unwrap();
+        app.wait_for(tr(h::HistoryWindows_Thumbnail_width)).unwrap();
+        app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Done)))
+            .unwrap();
+    }
 
-    // Navigate to Stats tab and check Share button + sections (even with empty history).
-    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Stats))).unwrap();
-    app.wait_for(tr(h::StatsWindow_Stats)).unwrap();
+    for key in [
+        m::MainWindow_FilterImages,
+        m::MainWindow_FilterVideos,
+        m::MainWindow_FilterUploaded,
+    ] {
+        app.press(&format!("role:button[{}]", tr(key))).unwrap();
+    }
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Favorites)))
+        .unwrap();
+
+    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Stats)))
+        .unwrap();
+    app.wait_for(tr(h::StatsWindow_Title)).unwrap();
     app.wait_for(tr(h::StatsWindow_Share)).unwrap();
+}
+
+#[test]
+fn unified_history_view_modes_preserve_a_live_capture() {
+    use sharex_l10n::{history as h, main as m, tr};
+
+    let mut app = start_wide();
+    app.press(&format!(
+        "role:button[{}]",
+        tr(sharex_l10n::helpers::HotkeyType_PrintScreen)
+    ))
+    .unwrap();
+    app.wait_for("Fullscreen Capture #1").unwrap();
+
+    for mode in [m::ApplicationSettingsWindow_ThumbnailView, m::MainWindow_GridWithPreview, m::ApplicationSettingsWindow_ListView] {
+        app.press(&format!("role:button[{}]", tr(mode))).unwrap();
+        app.wait_for("Fullscreen Capture #1").unwrap();
+    }
+
+    app.press(&format!("role:button[{}]", tr(m::MainWindow_FilterUploaded))).unwrap();
+    app.wait_for(tr(m::MainWindow_NoMatchingTasks)).unwrap();
+    app.press(&format!("role:button[{}]", tr(m::MainWindow_FilterAll))).unwrap();
+    app.wait_for("Fullscreen Capture #1").unwrap();
+    app.press(&format!("role:button[{}]", tr(h::HistoryWindows_Favorites))).unwrap();
+    app.wait_for(tr(m::MainWindow_NoMatchingTasks)).unwrap();
 }
 
 #[test]
@@ -1415,8 +1631,8 @@ fn region_and_select_region_flow() {
 
     let mut app = start_wide();
 
-    // Open Task settings -> Capture -> Preconfigured region -> SelectRegion button.
-    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_TaskSettings))).unwrap();
+    // Open Default task settings -> Capture -> Preconfigured region -> SelectRegion button.
+    open_task_settings(&mut app);
     app.press(&format!("role:button[{}] >> nth=1", tr(m::TaskSettingsWindow_Capture))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_SelectRegionWithEllipsis))).unwrap();
     app.wait_for(tr(sc::RegionCaptureWindow_RectangleRegion)).unwrap();
@@ -1426,6 +1642,10 @@ fn region_and_select_region_flow() {
     app.press(&format!("role:button[{}] >> nth=0", tr(m::MainMenuBuilder_Capture))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_Region))).unwrap();
     app.wait_for(tr(sc::RegionCaptureWindow_RectangleRegion)).unwrap();
+    // Copy sits on the region toolbar; with nothing selected or drawn it does nothing.
+    app.wait_for("id:region-copy").unwrap();
+    app.press_key("control+c").unwrap();
+    assert!(!app.shows(tr(sharex_l10n::image_editor::MainViewModel_ImageCopiedToClipboard)));
     app.press("role:button[Cancel]").unwrap();
     assert!(!app.shows(tr(sc::RegionCaptureWindow_RectangleRegion)));
 
@@ -1475,8 +1695,8 @@ fn screen_recording_and_deferred_controls_flow() {
     app.wait_for(tr(m::QuickTaskMenuEditorWindow_Add)).unwrap();
     app.press(&format!("role:button[{}]", tr(m::QuickTaskMenuEditorWindow_Close))).unwrap();
 
-    // 3. Task settings -> Screen recorder -> FFmpeg preset shows Faster_presets_hint when faster than fast.
-    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_TaskSettings))).unwrap();
+    // 3. Default task settings -> Screen recorder -> FFmpeg preset shows Faster_presets_hint when faster than fast.
+    open_task_settings(&mut app);
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_ScreenRecorder))).unwrap();
     let native = tr(m::TaskSettingsWindow_NativeRecorderEnabled);
     if app.shows(tr(m::TaskSettingsWindow_FFmpegRecorderOnly)) {
@@ -1496,15 +1716,12 @@ fn screen_recording_and_deferred_controls_flow() {
 }
 
 #[test]
-fn main_window_minimize_and_task_settings_customize_toolbar_modals() {
+fn task_settings_customize_toolbar_modals() {
     use sharex_l10n::{image_editor as ie, main as m, tr};
     let mut app = start_wide();
 
-    // Main window header exposes Minimize alongside Always on top and Maximize.
-    app.press(&format!("role:button[{}]", tr(m::MainWindow_Minimize))).unwrap();
-
-    // Task settings -> Region capture -> Customize toolbar... opens the toolbar customization modal.
-    app.press(&format!("role:button[{}]", tr(m::MainMenuBuilder_TaskSettings))).unwrap();
+    // Default task settings -> Region capture -> Customize toolbar... opens the toolbar customization modal.
+    open_task_settings(&mut app);
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_RegionCapture))).unwrap();
     app.press(&format!("role:button[{}]", tr(m::TaskSettingsWindow_CustomizeToolbarWithEllipsis))).unwrap();
     app.wait_for(tr(ie::ToolbarCustomizationDialogView_OK)).unwrap();

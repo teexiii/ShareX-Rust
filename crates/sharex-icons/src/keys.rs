@@ -549,3 +549,31 @@ pub mod photo_editor {
     pub const CHEVRON_RIGHT: &str = "photo-editor/chevron-right";
     pub const CLOSE: &str = "photo-editor/close";
 }
+
+/// The Video editor's own icons.
+pub mod video_editor {
+    pub const MAGNET: &str = "video-editor/magnet";
+    pub const CLOSE_GAP: &str = "video-editor/close-gap";
+    pub const TRIM_START: &str = "video-editor/trim-start";
+    pub const TRIM_END: &str = "video-editor/trim-end";
+    pub const EYE_OFF: &str = "video-editor/eye-off";
+    pub const LOCK_OPEN: &str = "video-editor/lock-open";
+    pub const ADD_VISUAL_TRACK: &str = "video-editor/add-visual-track";
+    pub const ADD_SOUND_TRACK: &str = "video-editor/add-sound-track";
+}
+
+/// The Audio editor's own icons.
+pub mod audio_editor {
+    pub const SPLIT: &str = "audio-editor/split";
+    pub const SILENCE: &str = "audio-editor/silence";
+    pub const KEEP: &str = "audio-editor/keep";
+    pub const FADE_IN: &str = "audio-editor/fade-in";
+    pub const FADE_OUT: &str = "audio-editor/fade-out";
+    pub const LOOP: &str = "audio-editor/loop";
+    pub const RECORD: &str = "audio-editor/record";
+    pub const MARKER: &str = "audio-editor/marker";
+    pub const JOIN: &str = "audio-editor/join";
+    pub const SOLO: &str = "audio-editor/solo";
+    pub const REVERSE: &str = "audio-editor/reverse";
+    pub const POWER: &str = "audio-editor/power";
+}

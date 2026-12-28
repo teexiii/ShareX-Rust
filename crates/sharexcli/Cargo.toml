@@ -1,0 +1,21 @@
+[package]
+name = "sharexcli"
+description = "ShareX command-line uploader and destination manager, for scripts and agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "sharexcli"
+path = "src/main.rs"
+
+[dependencies]
+env_logger.workspace = true
+log.workspace = true
+serde_json.workspace = true
+sharex-core.workspace = true
+sharex-destination-extensions.workspace = true
+sharex-uploaders.workspace = true

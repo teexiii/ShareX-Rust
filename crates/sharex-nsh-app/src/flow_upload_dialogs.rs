@@ -1,6 +1,8 @@
 //! Upload confirmation dialogs, upload dialogs (Shorten URL, Upload URL, Text, Clipboard,
 //! Folder upload, InputBox, OutputBox), and Drag-and-drop upload floating target (#2009).
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -14,7 +16,7 @@ use nsh_core::{
         desktop::{MenuItem, popup_menu_at, window as app_window},
         scroll,
     },
-    file_dialog::OpenDialog,
+    
     geometry::{px, size},
     prelude::*,
 };
@@ -486,7 +488,7 @@ pub fn open_upload_folder_dialog(store: AppStore, task: TaskSettings) {
         return;
     }
     let picked = pick_paths(OpenDialog::folders().title(crate::store::upload_dialog_title(tr(m::UploadManager_UploadFolder_Folder_upload))));
-    spawn(async move {
+    store.spawn_on_app_owner(async move {
         let Ok(Some(paths)) = picked.await else {
             return;
         };
@@ -524,7 +526,9 @@ fn submit_upload_dialog(store: AppStore, session: UploadDialogSession) {
                 );
             }
             ClipboardPreviewData::Text(txt) => {
-                store.upload_text_value(txt, session.task);
+                if !store.upload_clipboard_url_action(&txt, &session.task) {
+                    store.upload_text_value(txt, session.task);
+                }
             }
             ClipboardPreviewData::Files(files) => {
                 store.upload_files_batch(files, session.task);
@@ -1384,10 +1388,8 @@ pub fn prompt_box_window(store: AppStore) -> impl IntoElement {
                                     ActionVariant::Secondary,
                                     true,
                                     move || {
-                                        if !headless()
-                                            && let Ok(mut cb) = arboard::Clipboard::new()
-                                        {
-                                            let _ = cb.set_text(body_copy.clone());
+                                        if !headless() {
+                                            let _ = sharex_core::clipboard::copy_text(&body_copy);
                                         }
                                         store.status_line.set("Copied output text.".to_owned());
                                     },

@@ -2,7 +2,7 @@
 # Builds/stages ShareX and installs it for the current user (no root needed), or creates a tar.gz tarball.
 #
 #   packaging/linux/install-linux.sh                        build and install to ~/.local
-#   packaging/linux/install-linux.sh --package DIR          build/stage ShareX-<version>-linux-<arch>.tar.gz into DIR
+#   packaging/linux/install-linux.sh --package DIR          build/stage ShareX-Canary-<version>-linux-<arch>.tar.gz into DIR
 #   packaging/linux/install-linux.sh --prebuilt-dir D --package DIR
 #   ./install.sh                                            inside an extracted package: install it
 #   packaging/linux/install-linux.sh --uninstall            remove it again (settings and screenshots are kept)
@@ -16,8 +16,8 @@ usage() {
 Usage: install-linux.sh [options]
 
 Options:
-  --package <dir>        Create ShareX-<version>-linux-<arch>.tar.gz in <dir>
-  --prebuilt-dir <dir>   Use prebuilt sharex, sharex-trigger, sharex-native-messaging-host, and Models/ from <dir>
+  --package <dir>        Create ShareX-Canary-<version>-linux-<arch>.tar.gz in <dir>
+  --prebuilt-dir <dir>   Use prebuilt sharex, sharex-trigger, sharexcli, sharex-native-messaging-host, and Models/ from <dir>
   --version <X.Y.Z>      Override version (default: [workspace.package] version in Cargo.toml)
   --arch <x64|arm64>     Override target architecture label (default: from uname -m)
   --uninstall            Uninstall ShareX from PREFIX
@@ -37,6 +37,7 @@ esac
 old_slot_root="$(cat "$app_dir/slot-root" 2>/dev/null || true)"
 bin_link="$prefix/bin/sharex"
 trigger_link="$prefix/bin/sharex-trigger"
+cli_link="$prefix/bin/sharexcli"
 desktop_file="$prefix/share/applications/sharex.desktop"
 icon_file="$prefix/share/icons/hicolor/256x256/apps/sharex.png"
 license_file="$prefix/share/licenses/sharex/LICENSE.txt"
@@ -138,7 +139,7 @@ remove_slots() {
       *) echo "Refusing to clear the unexpected slot folder '$root'" >&2; exit 1 ;;
     esac
     rm -rf "$root/slot_a" "$root/slot_b" "$root"/.old-*
-    rm -f "$root/slots.json" "$root/running.lock" "$root/running.slot" "$root/restart.lock"
+    rm -f "$root/slots.json" "$root/running.lock" "$root/running.slot" "$root/restart.lock" "$root/launcher-path"
     [ "$root" = "$app_dir" ] || rmdir "$root" 2>/dev/null || true
   done
 }
@@ -180,7 +181,7 @@ if [ $do_uninstall -eq 1 ]; then
   stop_running
   remove_slots
   rm -rf "$app_dir"
-  rm -f "$bin_link" "$trigger_link" "$desktop_file" "$icon_file" "$license_file"
+  rm -f "$bin_link" "$trigger_link" "$cli_link" "$desktop_file" "$icon_file" "$license_file"
   user_manifest_folders | while read -r family folder; do
     manifest="$folder/$(manifest_name "$family")"
     [ -f "$manifest" ] && grep -qsF "\"$browser_host\"" "$manifest" && rm -f "$manifest"
@@ -217,20 +218,22 @@ else
     [ -x "$prebuilt_dir/sharex" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex" >&2; exit 1; }
     [ -x "$prebuilt_dir/sharex-launcher" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex-launcher" >&2; exit 1; }
     [ -x "$prebuilt_dir/sharex-trigger" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex-trigger" >&2; exit 1; }
+    [ -x "$prebuilt_dir/sharexcli" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharexcli" >&2; exit 1; }
     [ -x "$prebuilt_dir/sharex-native-messaging-host" ] || { echo "Missing prebuilt binary: $prebuilt_dir/sharex-native-messaging-host" >&2; exit 1; }
     build_out="$prebuilt_dir"
   else
     command -v cargo >/dev/null || { echo "cargo is required to build from source." >&2; exit 1; }
     echo "Building ShareX ($rid, profile=dist)..."
-    cargo build --manifest-path "$repo/Cargo.toml" --profile dist -p sharex -p sharex-launcher -p sharex-trigger -p sharex-native-messaging-host --locked
+    cargo build --manifest-path "$repo/Cargo.toml" --profile dist -p sharex -p sharex-launcher -p sharex-trigger -p sharexcli -p sharex-native-messaging-host --locked
     build_out="$repo/target/dist"
   fi
 
   mkdir -p "$staging/app"
   cp -a "$build_out/sharex" "$staging/app/sharex"
   cp -a "$build_out/sharex-trigger" "$staging/app/sharex-trigger"
+  cp -a "$build_out/sharexcli" "$staging/app/sharexcli"
   cp -a "$build_out/sharex-native-messaging-host" "$staging/app/sharex-native-messaging-host"
-  chmod +x "$staging/app/sharex" "$staging/app/sharex-trigger" "$staging/app/sharex-native-messaging-host"
+  chmod +x "$staging/app/sharex" "$staging/app/sharex-trigger" "$staging/app/sharexcli" "$staging/app/sharex-native-messaging-host"
   cp -a "$repo/crates/sharex-native-messaging-host/assets/host-manifest-chrome.json" "$staging/app/host-manifest-chrome.json"
   cp -a "$repo/crates/sharex-native-messaging-host/assets/host-manifest-firefox.json" "$staging/app/host-manifest-firefox.json"
   # ONNX Runtime for OCR and the Background remover, put next to the executables by sharex-onnx's build script.
@@ -241,7 +244,16 @@ else
   # The Independent JPEG Group's acknowledgement for the JPEG writer, written by sharex-tools' build script.
   [ -f "$build_out/Licenses/libjpeg-turbo_license.txt" ] || { echo "Missing $build_out/Licenses/libjpeg-turbo_license.txt (sharex-tools' build script writes it)" >&2; exit 1; }
   cp -a "$build_out/libonnxruntime.so" "$build_out/libonnxruntime_providers_shared.so" "$staging/app/"
+  # FFmpeg's libraries for the Video editor, put next to the executables by sharex-ffmpeg's build script.
+  for file in libavutil.so.61 libswresample.so.7 libswscale.so.10 libavcodec.so.63 libavformat.so.63 libavfilter.so.12; do
+    [ -f "$build_out/$file" ] || { echo "Missing $build_out/$file (sharex-ffmpeg's build script copies it there; see its build warnings)" >&2; exit 1; }
+    cp -a "$build_out/$file" "$staging/app/$file"
+  done
   cp -a "$build_out/Licenses" "$staging/app/Licenses"
+  # Release builds ship gtk4-layer-shell, which not every distribution has; a source build uses the system's.
+  if [ -f "$build_out/libgtk4-layer-shell.so.0" ]; then
+    cp -a "$build_out/libgtk4-layer-shell.so.0" "$staging/app/"
+  fi
   # Every crate's and other third-party notice, written from Cargo.lock (#1354).
   python3 "$repo/scripts/third-party-notices.py" --output "$staging/app/Licenses/ThirdPartyNotices.txt"
   chmod 644 "$staging/app/Licenses/ThirdPartyNotices.txt"
@@ -263,7 +275,9 @@ else
 
   if [ -n "$out" ]; then
     # Bundle a pinned BtbN GPL build of FFmpeg 9.1 into the portable tarball (and the AppImage built from it),
-    # matching the Windows release. ShareX looks beside its executable for `ffmpeg`.
+    # matching the Windows release. ShareX looks beside its executable for `ffmpeg`. The Windows package
+    # (.github/workflows/build.yml) and the libraries (crates/sharex-ffmpeg/build.rs) pin the same autobuild; move all
+    # three together.
     case "$rid" in
       linux-x64)
         ffmpeg_dir="ffmpeg-n9.1-7-gb19b76de55-linux64-gpl-9.1"
@@ -315,7 +329,7 @@ if [ -n "$out" ]; then
   else
     version="$(read_workspace_version "$repo/Cargo.toml")"
   fi
-  name="ShareX-$version-$rid"
+  name="ShareX-Canary-$version-$rid"
   mkdir -p "$out" "$staging/$name"
   cp -a "$source_app" "$staging/$name/app"
   cp -a "$icon_source" "$staging/$name/sharex.png"
@@ -349,39 +363,42 @@ if $use_slots; then
   # Next to the launcher: what other programs start by a path that must not change with the slot.
   mkdir -p "$app_dir"
   cp -a "$source_launcher" "$app_dir/sharex-launcher"
-  cp -a "$source_app/sharex-trigger" "$source_app/sharex-native-messaging-host" "$app_dir/"
+  cp -a "$source_app/sharex-trigger" "$source_app/sharexcli" "$source_app/sharex-native-messaging-host" "$app_dir/"
   cp -a "$source_app/host-manifest-chrome.json" "$source_app/host-manifest-firefox.json" "$app_dir/"
-  chmod +x "$app_dir/sharex-launcher" "$app_dir/sharex-trigger" "$app_dir/sharex-native-messaging-host"
+  chmod +x "$app_dir/sharex-launcher" "$app_dir/sharex-trigger" "$app_dir/sharexcli" "$app_dir/sharex-native-messaging-host"
   # Startup entries and compositor key bindings of an earlier install start app/sharex.
   ln -s sharex-launcher "$app_dir/sharex"
   mkdir -p -m 700 "$slot_root"
   chmod go-w "$slot_root"
   printf '%s\n' "$slot_root" > "$app_dir/slot-root"
+  # And the way back: sharexcli run straight from a slot finds the launcher, and so the settings, with it.
+  printf '%s\n' "$app_dir/sharex-launcher" > "$slot_root/launcher-path"
   cp -a "$source_app" "$slot_root/slot_a"
   chmod +x "$slot_root/slot_a/sharex"
   ln -sf "$app_dir/sharex-launcher" "$bin_link"
 else
   cp -a "$source_app" "$destdir$app_dir"
-  chmod +x "$destdir$app_dir/sharex" "$destdir$app_dir/sharex-trigger" "$destdir$app_dir/sharex-native-messaging-host"
+  chmod +x "$destdir$app_dir/sharex" "$destdir$app_dir/sharex-trigger" "$destdir$app_dir/sharexcli" "$destdir$app_dir/sharex-native-messaging-host"
   if [ -f "$destdir$app_dir/ffmpeg" ]; then
     chmod +x "$destdir$app_dir/ffmpeg"
   fi
   ln -sf "$app_dir/sharex" "$destdir$bin_link"
 fi
 ln -sf "$app_dir/sharex-trigger" "$destdir$trigger_link"
+ln -sf "$app_dir/sharexcli" "$destdir$cli_link"
 cp -a "$icon_source" "$destdir$icon_file"
 [ -f "$license_source" ] && cp -a "$license_source" "$destdir$license_file"
 
 cat >"$destdir$desktop_file" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=ShareX
+Name=ShareX Canary
 GenericName=Screenshot and upload tool
 Comment=Capture, annotate and share screenshots
 Exec=$bin_link %F
 Icon=sharex
 Terminal=false
-StartupWMClass=ShareX
+StartupWMClass=com.getsharex.ShareX.Canary
 Categories=Graphics;Utility;
 Actions=Region;FullScreen;Window;
 X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2

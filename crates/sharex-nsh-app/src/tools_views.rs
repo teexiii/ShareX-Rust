@@ -1,12 +1,14 @@
 //! The Tools page on NSH: each ShareX tool with its translated labels, working on real files and the clipboard.
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use nsh_base::input;
 use nsh_core::{
     element::ImageSrc,
     geometry::{bounds, point, px, size},
     prelude::*,
 };
-use nsh_core::file_dialog::{FileFilter, OpenDialog, SaveDialog};
+use nsh_core::file_dialog::FileFilter;
 use sharex_l10n::{main as m, tools as tl, tr};
 use sharex_nsh_ui::{ActionVariant, Rgba8Ext, ShareXTheme, action_button, card, section_heading};
 use std::path::PathBuf;
@@ -52,6 +54,8 @@ pub enum ActiveTool {
     VideoPlayer,
     VideoThumbnailer,
     VideoTrimmer,
+    VideoEditor,
+    AudioEditor,
     AutoCapture,
     ScrollingCapture,
     Ruler,
@@ -255,10 +259,7 @@ fn qr_code_tool(t: ShareXTheme) -> impl IntoElement {
                 }))
                 .child(action_button(t, tr(tl::QRCodeWindow_Copy_image), ActionVariant::Secondary, move || {
                     let Some(img) = qr.get_untracked() else { return };
-                    let (w, h) = (img.width() as usize, img.height() as usize);
-                    let copied = arboard::Clipboard::new().and_then(|mut cb| {
-                        cb.set_image(arboard::ImageData { width: w, height: h, bytes: img.into_raw().into() })
-                    });
+                    let copied = sharex_core::clipboard::copy_image(&img);
                     status.set(match copied {
                         Ok(()) => tr(tl::OCRWindow_Copied_to_clipboard).to_owned(),
                         Err(e) => e.to_string(),
@@ -493,9 +494,7 @@ fn clipboard_viewer_tool(t: ShareXTheme) -> impl IntoElement {
                         .gap_2()
                         .child(action_button(t, tr(tl::ClipboardViewerWindow_Refresh), ActionVariant::Primary, refresh))
                         .child(action_button(t, tr(tl::ClipboardViewerWindow_Clear), ActionVariant::Secondary, move || {
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                let _ = cb.clear();
-                            }
+                            let _ = sharex_core::clipboard::clear();
                             refresh();
                         })),
                 ),

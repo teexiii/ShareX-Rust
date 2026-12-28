@@ -4,27 +4,32 @@ members = ["crates/*", "benchmarking/parity"]
 default-members = ["crates/sharex"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.7.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-# Native Shell (NSH) — pinned to ShareX/nsh `fork/v0.10.1` commit (`v0.10.1+sharex.1`, see ShareX/nsh PATCHES.md).
-# Pure-Rust mode: `default-features = false` omits QuickJS (`js`), shipping no JavaScript VM.
-nsh-core = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af" }
-nsh-base = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false }
-nsh-engine = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false, features = ["shader"] }
-nsh-testing = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false }
-nsh-platform-linux = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false, features = ["shader", "svg", "webp", "sound", "layer-shell"] }
-nsh-platform-macos = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false, features = ["shader", "svg"] }
-nsh-platform-windows = { git = "https://github.com/ShareX/nsh", rev = "ad2220ab0e734b76d03eb491c2133df5fd79d5af", default-features = false, features = ["shader", "svg"] }
+# Native Shell (NSH) — pinned to ShareX/nsh `sharex` (`fork/v0.11.0`) commit (`v0.11.0+sharex.2`, see ShareX/nsh PATCHES.md).
+# `nsh-engine` enables `js` + `net` for the headless NSH 0.11 Destination Extension host (`Extensions.activate` / `.nshpkg`).
+nsh-core = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e" }
+nsh-base = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false }
+nsh-gpu = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e" }
+nsh-engine = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false, features = ["js-core", "net", "shader"] }
+nsh-testing = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false }
+nsh-platform-linux = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false, features = ["shader", "svg", "webp", "sound", "layer-shell"] }
+nsh-platform-macos = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false, features = ["shader", "svg"] }
+nsh-platform-windows = { git = "https://github.com/ShareX/nsh", rev = "48c0377789a5acb6ef633b77ddbf82741336ef8e", default-features = false, features = ["shader", "svg"] }
 
 # Internal crates.
+sharex-nsh-audio-editor = { path = "crates/sharex-nsh-audio-editor" }
 sharex-nsh-ui = { path = "crates/sharex-nsh-ui" }
 sharex-nsh-region = { path = "crates/sharex-nsh-region" }
 sharex-nsh-editor = { path = "crates/sharex-nsh-editor" }
 sharex-nsh-history = { path = "crates/sharex-nsh-history" }
+sharex-nsh-media-ui = { path = "crates/sharex-nsh-media-ui" }
 sharex-nsh-photo-editor = { path = "crates/sharex-nsh-photo-editor" }
+sharex-nsh-video-editor = { path = "crates/sharex-nsh-video-editor" }
+sharex-nsh-video-trimmer = { path = "crates/sharex-nsh-video-trimmer" }
 sharex-nsh-app = { path = "crates/sharex-nsh-app" }
 sharex-theme = { path = "crates/sharex-theme" }
 sharex-icons = { path = "crates/sharex-icons" }
@@ -34,11 +39,16 @@ sharex-render = { path = "crates/sharex-render" }
 sharex-updater = { path = "crates/sharex-updater" }
 sharex-imaging = { path = "crates/sharex-imaging" }
 sharex-media = { path = "crates/sharex-media" }
+sharex-ffmpeg = { path = "crates/sharex-ffmpeg" }
+sharex-video-editor = { path = "crates/sharex-video-editor" }
+sharex-test-support = { path = "crates/sharex-test-support" }
 sharex-capture = { path = "crates/sharex-capture" }
 sharex-core = { path = "crates/sharex-core" }
 sharex-ipc = { path = "crates/sharex-ipc" }
 sharex-history = { path = "crates/sharex-history" }
+sharexcli = { path = "crates/sharexcli" }
 sharex-uploaders = { path = "crates/sharex-uploaders" }
+sharex-destination-extensions = { path = "crates/sharex-destination-extensions" }
 sharex-session = { path = "crates/sharex-session" }
 sharex-record = { path = "crates/sharex-record" }
 sharex-tools = { path = "crates/sharex-tools" }
@@ -47,6 +57,7 @@ sharex-ocr = { path = "crates/sharex-ocr" }
 sharex-onnx = { path = "crates/sharex-onnx" }
 sharex-background-remover = { path = "crates/sharex-background-remover" }
 sharex-photo-editor = { path = "crates/sharex-photo-editor" }
+sharex-audio-editor = { path = "crates/sharex-audio-editor" }
 
 # Imaging.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "tiff"] }
@@ -108,6 +119,9 @@ opt-level = 2
 [profile.dev.package.sharex-photo-editor]
 opt-level = 2
 
+[profile.dev.package.sharex-audio-editor]
+opt-level = 2
+
 # Selecting a History row resizes the screenshot for the preview pane: at opt-level 0 that took ~460 ms for a
 # 1776 x 2097 PNG, at opt-level 2 ~20 ms, so moving between rows lagged visibly.
 [profile.dev.package.sharex-nsh-history]
@@ -138,6 +152,9 @@ opt-level = 0
 opt-level = 0
 
 [profile.ci.package.sharex-photo-editor]
+opt-level = 0
+
+[profile.ci.package.sharex-audio-editor]
 opt-level = 0
 
 [profile.ci.package.sharex-capture]

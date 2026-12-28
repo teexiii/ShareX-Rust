@@ -1,27 +1,27 @@
-//! ShareX Main Window layout, flyout menus, Start Screen, Task List, and About dialog on NSH.
+//! ShareX Main Window layout, flyout menus, Start Screen, Task List, and About panel on NSH.
 
 use nsh_base::button;
 use nsh_core::{
     color::hsla,
-    desktop::{WindowAttributes, WindowKind, WindowLevel, WindowMode},
-    element::desktop::{main_window, window as app_window},
+    desktop::WindowKind,
+    element::desktop::window as app_window,
     geometry::{px, size},
     prelude::*,
 };
 use sharex_core::{
-    AfterCaptureTasks, AfterUploadTasks, HotkeyType, TaskViewMode, destinations,
-    destinations_menu::{DestinationMenuItem, DestinationSectionKind, destinations_menu_model},
+    AfterCaptureTasks, AfterUploadTasks, HotkeyType, TaskViewMode,
 };
 use sharex_icons::app as i;
 use sharex_l10n::{main as m, tr};
 use sharex_nsh_ui::{
-    ActionVariant, ShareXTheme, action_button, card, check_item, flyout_item, header_button,
+    ActionVariant, ShareXTheme, action_button, card, flyout_item, header_button,
     nav_item, nav_separator, section_heading, status_badge,
 };
 
 #[path = "flyout_controls.rs"]
 mod flyout_controls;
 
+use crate::destinations_menu::{menu_sections, pick_menu_destination};
 use crate::store::{AppStore, CaptureSubmenu, FlyoutPanel, MainView};
 use crate::tools_views::ActiveTool;
 use flyout_controls::{
@@ -32,12 +32,17 @@ use flyout_controls::{
 /// right-hand workspace (Start Screen / Task List / History / Settings) + status bar.
 pub(crate) fn shell(store: AppStore) -> impl IntoElement {
     let t = store.theme;
-    nsh_core::element::on_key("escape", move |_| {
-        if store.active_flyout.get_untracked().is_some() {
-            store.active_flyout.set(None);
-            store.capture_submenu.set(None);
-        }
-    });
+    // Let the focused editor see Escape after the shell has dismissed any flyout.
+    nsh_core::element::on_key_with(
+        "escape",
+        nsh_core::element::KeyOptions { pass_through: true, ..Default::default() },
+        move |_| {
+            if store.active_flyout.get_untracked().is_some() {
+                store.active_flyout.set(None);
+                store.capture_submenu.set(None);
+            }
+        },
+    );
     view()
         .flex_1()
         .flex_col()
@@ -141,6 +146,7 @@ fn header_bar(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .child(header_update_pill(store))
                 .child(header_button(
                     t,
                     i::IMAGE,
@@ -154,71 +160,6 @@ fn header_bar(store: AppStore) -> impl IntoElement {
                     move || store.view_mode.get() == TaskViewMode::ThumbnailView,
                     move || store.toggle_view_mode(),
                 ))
-                .child(
-                    view()
-                        .tooltip(sharex_nsh_ui::styled_tooltip(t, tr(m::MainWindow_AlwaysOnTop)))
-                        .child(header_button(
-                            t,
-                            i::CAPTION_PIN,
-                            move || tr(m::MainWindow_AlwaysOnTop),
-                            move || store.always_on_top.get(),
-                            move || {
-                                let next = !store.always_on_top.get_untracked();
-                                store.always_on_top.set(next);
-                                if !crate::store_settings::headless() {
-                                    let mut attrs = WindowAttributes::default();
-                                    attrs.level = Some(if next {
-                                        WindowLevel::Floating
-                                    } else {
-                                        WindowLevel::Normal
-                                    });
-                                    main_window().set(attrs);
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .tooltip(sharex_nsh_ui::styled_tooltip(t, tr(m::MainWindow_Minimize)))
-                        .child(header_button(
-                            t,
-                            i::CAPTION_MINIMIZE,
-                            move || tr(m::MainWindow_Minimize),
-                            move || false,
-                            move || {
-                                if !crate::store_settings::headless() {
-                                    main_window().minimize();
-                                }
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .tooltip(sharex_nsh_ui::styled_tooltip(t, tr(m::MainWindow_MaximizeOrRestore)))
-                        .child(header_button(
-                            t,
-                            i::CAPTION_MAXIMIZE,
-                            move || {
-                                if store.window_maximized.get() {
-                                    tr(m::MainWindow_Restore)
-                                } else {
-                                    tr(m::MainWindow_Maximize)
-                                }
-                            },
-                            move || store.window_maximized.get(),
-                            move || {
-                                let next = !store.window_maximized.get_untracked();
-                                store.window_maximized.set(next);
-                                if !crate::store_settings::headless() {
-                                    main_window().set_mode(if next {
-                                        WindowMode::Maximized
-                                    } else {
-                                        WindowMode::Normal
-                                    });
-                                }
-                            },
-                        )),
-                )
                 .child(header_button(
                     t,
                     i::CAPTION_MOON,
@@ -234,6 +175,107 @@ fn header_bar(store: AppStore) -> impl IntoElement {
                     move || t.toggle(),
                 )),
         )
+}
+
+/// Chrome-style top-right update pill in the main window header: stays hidden while idle,
+/// checking, or downloading, and surfaces a one-click "Restart to update" pill as soon as a
+/// background update is staged and ready.
+fn header_update_pill(store: AppStore) -> impl IntoElement {
+    let t = store.theme;
+    dynamic(move || {
+        let _ = t.language.get();
+        match store.update_ui_state.get() {
+            crate::store::UpdateUiState::ReadyToRestart { is_installer, .. } => {
+                let label = if is_installer {
+                    tr(m::UpdateMessageWindow_InstallUpdate)
+                } else {
+                    tr(m::AboutWindow_RestartToUpdate)
+                };
+                button()
+                    .test_id("header-update-btn")
+                    .on_press(move || store.install_and_restart_update())
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(26.0))
+                    .px_3()
+                    .rounded(px(13.0))
+                    .bg(move || t.accent())
+                    .border_1()
+                    .border_color(move || t.accent_border())
+                    .active(|s| s.opacity(0.78))
+                    .child(
+                        view()
+                            .text_color(move || t.accent_fg())
+                            .child(sharex_nsh_ui::icon(i::REFRESH, 13.0)),
+                    )
+                    .child(
+                        text(label)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || t.accent_fg()),
+                    )
+                    .into_element()
+            }
+            crate::store::UpdateUiState::Applying { is_installer, .. } => {
+                let label = if is_installer {
+                    tr(m::UpdateMessageWindow_InstallUpdate)
+                } else {
+                    tr(m::AboutWindow_RestartToUpdate)
+                };
+                view()
+                    .test_id("header-update-btn")
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(26.0))
+                    .px_3()
+                    .rounded(px(13.0))
+                    .bg(move || t.accent())
+                    .border_1()
+                    .border_color(move || t.accent_border())
+                    .opacity(0.65)
+                    .child(
+                        view()
+                            .text_color(move || t.accent_fg())
+                            .child(sharex_nsh_ui::icon(i::REFRESH, 13.0)),
+                    )
+                    .child(
+                        text(label)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || t.accent_fg()),
+                    )
+                    .into_element()
+            }
+            crate::store::UpdateUiState::AvailableNotifyOnly { .. } => button()
+                .test_id("header-update-btn")
+                .on_press(move || store.update_dialog_open.set(true))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(26.0))
+                .px_3()
+                .rounded(px(13.0))
+                .bg(move || t.control_bg())
+                .border_1()
+                .border_color(move || t.control_border())
+                .active(|s| s.opacity(0.78))
+                .child(
+                    view()
+                        .text_color(move || t.text())
+                        .child(sharex_nsh_ui::icon(i::DOWNLOAD, 13.0)),
+                )
+                .child(
+                    text(tr(m::AboutWindow_NewVersionAvailable))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || t.text()),
+                )
+                .into_element(),
+            _ => view().into_element(),
+        }
+    })
 }
 
 fn sidebar(store: AppStore) -> impl IntoElement {
@@ -332,14 +374,6 @@ fn sidebar(store: AppStore) -> impl IntoElement {
                 ))
                 .child(nav_item(
                     t,
-                    tr(m::MainMenuBuilder_TaskSettings),
-                    i::SLIDERS,
-                    false,
-                    move || store.main_view.get() == MainView::TaskSettings,
-                    move || store.open_view(MainView::TaskSettings),
-                ))
-                .child(nav_item(
-                    t,
                     tr(m::MainMenuBuilder_HotkeySettings),
                     i::KEYBOARD,
                     false,
@@ -362,7 +396,7 @@ fn sidebar(store: AppStore) -> impl IntoElement {
                     move || store.main_view.get() == MainView::CustomUploaderSettings,
                     move || store.open_view(MainView::CustomUploaderSettings),
                 ))
-                // Group 4: Screenshots folder, History, Image history, Stats
+                // Group 4: Screenshots folder, History, Stats
                 .child(nav_separator(t))
                 .child(nav_item(
                     t,
@@ -377,21 +411,10 @@ fn sidebar(store: AppStore) -> impl IntoElement {
                     tr(m::MainMenuBuilder_History),
                     i::HISTORY,
                     false,
-                    move || store.main_view.get() == MainView::History && !store.history_image_mode.get(),
+                    move || store.main_view.get() == MainView::Tasks,
                     move || {
-                        store.history_image_mode.set(false);
-                        store.open_view(MainView::History);
-                    },
-                ))
-                .child(nav_item(
-                    t,
-                    tr(m::MainMenuBuilder_ImageHistory),
-                    i::IMAGE_HISTORY,
-                    false,
-                    move || store.main_view.get() == MainView::History && store.history_image_mode.get(),
-                    move || {
-                        store.history_image_mode.set(true);
-                        store.open_view(MainView::History);
+                        store.open_view(MainView::Tasks);
+                        store.restore_history_view();
                     },
                 ))
                 .child(nav_item(
@@ -441,11 +464,8 @@ fn sidebar(store: AppStore) -> impl IntoElement {
                     tr(m::MainMenuBuilder_About),
                     i::INFO,
                     false,
-                    move || store.about_open.get(),
-                    move || {
-                        store.active_flyout.set(None);
-                        store.about_open.set(true);
-                    },
+                    move || store.main_view.get() == MainView::About,
+                    move || store.open_about(),
                 )),
         )
 }
@@ -488,7 +508,7 @@ fn flyout_drawer(store: AppStore) -> impl IntoElement {
         ))
         .child(when(
             move || store.active_flyout.get() == Some(FlyoutPanel::Destinations),
-            move || view().w(px(280.0)).flex_1().child(destinations_flyout(store)),
+            move || view().w(px(360.0)).min_w_0().flex_1().child(destinations_flyout(store)),
         ))
         .child(when(
             move || store.active_flyout.get() == Some(FlyoutPanel::Debug),
@@ -1055,14 +1075,22 @@ pub(crate) fn tool_categories() -> Vec<(&'static str, Vec<NshToolEntry>)> {
         ),
         (
             tr(m::MainMenuBuilder_ToolCategoryVideo),
-            vec![
-                tool_entry("MainMenuBuilder_AnimatedGifMaker", m::MainMenuBuilder_AnimatedGifMaker, i::ANIMATED_GIF_MAKER, true, open_active_tool(ActiveTool::AnimatedGifMaker)),
-                tool_entry("MainMenuBuilder_AnimatedGifTrimmer", m::MainMenuBuilder_AnimatedGifTrimmer, i::SCISSORS_FRAME, true, open_active_tool(ActiveTool::AnimatedGifTrimmer)),
-                tool_entry("MainMenuBuilder_VideoConverter", m::MainMenuBuilder_VideoConverter, i::VIDEO_CONVERTER, true, open_active_tool(ActiveTool::VideoConverter)),
-                tool_entry("MainMenuBuilder_VideoPlayer", m::MainMenuBuilder_VideoPlayer, i::CIRCLE_PLAY, true, open_active_tool(ActiveTool::VideoPlayer)),
-                tool_entry("MainMenuBuilder_VideoThumbnailer", m::MainMenuBuilder_VideoThumbnailer, i::CLAPPERBOARD, true, open_active_tool(ActiveTool::VideoThumbnailer)),
-                tool_entry("MainMenuBuilder_VideoTrimmer", m::MainMenuBuilder_VideoTrimmer, i::SCISSORS, true, open_active_tool(ActiveTool::VideoTrimmer)),
-            ],
+            {
+                let mut video_editor = tool_entry("MainMenuBuilder_VideoEditor", m::MainMenuBuilder_VideoEditor, i::FILM, true, open_active_tool(ActiveTool::VideoEditor));
+                video_editor.badge = Some(tr(m::MainMenuBuilder_NewBadge));
+                let mut audio_editor = tool_entry("MainMenuBuilder_AudioEditor", m::MainMenuBuilder_AudioEditor, i::AUDIO, true, open_active_tool(ActiveTool::AudioEditor));
+                audio_editor.badge = Some(tr(m::MainMenuBuilder_NewBadge));
+                vec![
+                    tool_entry("MainMenuBuilder_AnimatedGifMaker", m::MainMenuBuilder_AnimatedGifMaker, i::ANIMATED_GIF_MAKER, true, open_active_tool(ActiveTool::AnimatedGifMaker)),
+                    tool_entry("MainMenuBuilder_AnimatedGifTrimmer", m::MainMenuBuilder_AnimatedGifTrimmer, i::SCISSORS_FRAME, true, open_active_tool(ActiveTool::AnimatedGifTrimmer)),
+                    audio_editor,
+                    tool_entry("MainMenuBuilder_VideoConverter", m::MainMenuBuilder_VideoConverter, i::VIDEO_CONVERTER, true, open_active_tool(ActiveTool::VideoConverter)),
+                    video_editor,
+                    tool_entry("MainMenuBuilder_VideoPlayer", m::MainMenuBuilder_VideoPlayer, i::CIRCLE_PLAY, true, open_active_tool(ActiveTool::VideoPlayer)),
+                    tool_entry("MainMenuBuilder_VideoThumbnailer", m::MainMenuBuilder_VideoThumbnailer, i::CLAPPERBOARD, true, open_active_tool(ActiveTool::VideoThumbnailer)),
+                    tool_entry("MainMenuBuilder_VideoTrimmer", m::MainMenuBuilder_VideoTrimmer, i::SCISSORS, true, open_active_tool(ActiveTool::VideoTrimmer)),
+                ]
+            },
         ),
         (
             tr(m::MainMenuBuilder_ToolCategoryData),
@@ -1259,6 +1287,16 @@ fn debug_flyout(store: AppStore) -> impl IntoElement {
             upload_items
         },
     ));
+    items = items
+        .child(nav_separator(t))
+        .child(flyout_action(
+            t,
+            tr(m::AboutWindow_PreviewUpdateEffect),
+            i::SPARKLES,
+            None,
+            true,
+            move || store.trigger_restart_fx_preview(),
+        ));
     view()
         .flex_1()
         .gap_1()
@@ -1330,177 +1368,242 @@ fn workflow_item(t: ShareXTheme, title: String, keys: Option<String>, on_press: 
     item
 }
 
-/// `MainMenuBuilder.BuildDestinationsMenu` from the shared `sharex_core::destinations_menu` model: one category per
-/// data type, headed "Image uploader: Imgur", that opens its destinations by their display names. Picking one stores
-/// its enum name, as the GPUI app does.
-fn destinations_flyout(store: AppStore) -> impl IntoElement {
-    let t = store.theme;
-    let model = destinations_menu_model(&store.destination_task_untracked());
-    let mut sections = view().gap_1();
-    for section in model.sections {
-        let kind = section.kind;
-        let items = section.items;
-        sections = sections
-            .child(flyout_item(t, move || section_header(store, kind), i::DESTINATIONS, None, move || {
-                store.dest_section_open.update(|open| {
-                    *open = if *open == Some(kind) { None } else { Some(kind) };
-                });
-            }))
-            .child(when(
-                move || store.dest_section_open.get() == Some(kind),
-                move || destination_items(store, kind, items.clone()),
-            ));
-    }
-    view()
-        .flex_1()
-        .gap_1()
-        .child(section_heading(t, tr(m::MainMenuBuilder_Destinations)))
+fn destination_header_item(
+    t: ShareXTheme,
+    label: String,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tooltip_label = label.clone();
+    nsh_base::button()
+        .on_press(on_press)
+        .w_full()
+        .min_w_0()
+        .h(px(30.0))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .bg(Hsla::transparent_black())
+        .active(|s| s.opacity(0.78))
+        .tooltip(sharex_nsh_ui::styled_tooltip(t, tooltip_label))
         .child(
-            scroll().flex_1().child(
-                sections.child(nav_separator(t)).child(flyout_item(
-                    t,
-                    model.settings_item,
-                    i::DESTINATION_SETTINGS,
-                    None,
-                    move || store.open_view(MainView::DestinationSettings),
-                )),
-            ),
+            view()
+                .flex_shrink_0()
+                .text_color(move || t.text_secondary())
+                .child(sharex_nsh_ui::icon(i::DESTINATIONS, 14.0)),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    text(label)
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(move || t.text()),
+                ),
         )
 }
 
-/// A category's header with its current destination ("Image uploader: Imgur"), following each pick.
-pub(crate) fn section_header(store: AppStore, kind: DestinationSectionKind) -> String {
-    destinations_menu_model(&store.destination_task())
-        .sections
-        .into_iter()
-        .find(|s| s.kind == kind)
-        .map(|s| s.header)
-        .unwrap_or_default()
-}
-
-/// A category's destinations as checkable rows; "FileUploader" is followed by the file destinations, indented.
-pub(crate) fn destination_items(store: AppStore, kind: DestinationSectionKind, items: Vec<DestinationMenuItem>) -> View {
-    let t = store.theme;
-    let mut list = view().gap_1().pl_3();
-    for item in items {
-        let value = static_name(kind, false, &item.value);
-        list = list.child(check_item(
-            t,
-            item.label,
-            move || is_selected(store, kind, value, false),
-            move || store.pick_destination(kind, value, false),
-        ));
-        if !item.children.is_empty() {
-            let mut files = view().gap_1().pl_4();
-            for child in item.children {
-                let value = static_name(kind, true, &child.value);
-                files = files.child(check_item(
-                    t,
-                    child.label,
-                    move || is_selected(store, kind, value, true),
-                    move || store.pick_destination(kind, value, true),
-                ));
+fn destination_check_item(
+    t: ShareXTheme,
+    label: String,
+    checked: bool,
+    on_toggle: impl Fn() + 'static,
+) -> impl IntoElement {
+    let tooltip_label = label.clone();
+    nsh_base::button()
+        .on_press(on_toggle)
+        .w_full()
+        .min_w_0()
+        .h(px(30.0))
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .bg(move || {
+            if checked {
+                t.control_bg()
+            } else {
+                Hsla::transparent_black()
             }
-            list = list.child(files);
-        }
-    }
-    list
+        })
+        .active(|s| s.opacity(0.8))
+        .tooltip(sharex_nsh_ui::styled_tooltip(t, tooltip_label))
+        .child(
+            view()
+                .flex_shrink_0()
+                .size(px(15.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(move || if checked { t.accent() } else { t.control_border() })
+                .bg(move || if checked { t.accent() } else { Hsla::transparent_black() })
+                .items_center()
+                .justify_center()
+                .child(when(
+                    move || checked,
+                    move || {
+                        view()
+                            .text_color(move || t.accent_fg())
+                            .child(sharex_nsh_ui::icon(i::CHECK, 10.0))
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    text(label)
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.0))
+                        .text_color(move || t.text()),
+                ),
+        )
 }
 
-/// The `'static` enum name for `value` from its destination list (the model hands out owned copies).
-pub(crate) fn static_name(kind: DestinationSectionKind, file_child: bool, value: &str) -> &'static str {
-    let list = match (kind, file_child) {
-        (_, true) | (DestinationSectionKind::File, _) => &destinations::FILE_DESTINATIONS,
-        (DestinationSectionKind::Image, false) => &destinations::IMAGE_DESTINATIONS,
-        (DestinationSectionKind::Text, false) => &destinations::TEXT_DESTINATIONS,
-        (DestinationSectionKind::UrlShortener, _) => &destinations::URL_SHORTENERS,
-        (DestinationSectionKind::UrlSharing, _) => &destinations::URL_SHARING_SERVICES,
-    };
-    list.names().find(|n| *n == value).unwrap_or("")
-}
-
-/// Whether `value` is the category's current destination (`file_child`: its file destination under "FileUploader").
-fn is_selected(store: AppStore, kind: DestinationSectionKind, value: &str, file_child: bool) -> bool {
-    match (kind, file_child) {
-        (DestinationSectionKind::Image, false) => store.image_dest.with(|v| v == value),
-        (DestinationSectionKind::Image, true) => store.image_file_dest.with(|v| v == value),
-        (DestinationSectionKind::Text, false) => store.text_dest.with(|v| v == value),
-        (DestinationSectionKind::Text, true) => store.text_file_dest.with(|v| v == value),
-        (DestinationSectionKind::File, _) => store.file_dest.with(|v| v == value),
-        (DestinationSectionKind::UrlShortener, _) => store.shortener_dest.with(|v| v == value),
-        (DestinationSectionKind::UrlSharing, _) => store.sharing_dest.with(|v| v == value),
-    }
+fn destinations_flyout(store: AppStore) -> impl IntoElement {
+    let t = store.theme;
+    view()
+        .test_id("destinations-flyout")
+        .w_full()
+        .min_w_0()
+        .flex_1()
+        .gap_1()
+        .child(section_heading(t, tr(m::MainMenuBuilder_Destinations)))
+        .child(scroll().w_full().min_w_0().flex_1().child(
+            view()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(dynamic(move || {
+                    let mut sections = view().w_full().min_w_0().gap_1();
+                    for section in menu_sections(store) {
+                        let kind = section.kind;
+                        sections = sections
+                            .child(destination_header_item(t, section.header, move || {
+                                store.dest_section_open.update(|open| {
+                                    *open = if *open == Some(kind) { None } else { Some(kind) };
+                                });
+                            }))
+                            .child(when(
+                                move || store.dest_section_open.get() == Some(kind),
+                                move || {
+                                    let mut list = view().w_full().min_w_0().gap_1().pl_3();
+                                    if section.items.is_empty() {
+                                        return list.child(flyout_item(
+                                            t,
+                                            tr(m::DestinationWorkspace_AddDestination),
+                                            i::DESTINATION_SETTINGS,
+                                            None,
+                                            move || store.open_view(MainView::DestinationSettings),
+                                        ));
+                                    }
+                                    for item in &section.items {
+                                        let value = item.value.clone();
+                                        let selected = item.selected;
+                                        list = list.child(destination_check_item(
+                                            t,
+                                            item.label.clone(),
+                                            selected,
+                                            move || pick_menu_destination(store, kind, &value),
+                                        ));
+                                    }
+                                    list
+                                },
+                            ));
+                    }
+                    sections
+                }))
+                .child(nav_separator(t))
+                .child(flyout_item(
+                    t, tr(m::MainMenuBuilder_DestinationSettings), i::DESTINATION_SETTINGS, None,
+                    move || store.open_view(MainView::DestinationSettings),
+                )),
+        ))
 }
 
 fn workspace(store: AppStore) -> impl IntoElement {
     view()
         .flex_1()
-        .p_5()
-        .gap_4()
+        .min_w_0()
+        .min_h(px(0.0))
         .child(when(
-            move || store.main_view.get() == MainView::Tasks,
-            move || crate::main_tasks_view::tasks_workspace(store),
+            move || store.main_view.get() == MainView::About,
+            move || crate::about_window::about_panel(store),
         ))
         .child(when(
-            move || store.main_view.get() == MainView::History,
-            move || history_page(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::ApplicationSettings,
-            move || crate::settings_app::app_settings_view(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::TaskSettings,
-            move || crate::settings_views::task_settings_view(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::HotkeySettings,
-            move || crate::settings_views::hotkey_settings_view(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::DestinationSettings,
-            move || crate::settings_views::destination_settings_view(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::Tools,
-            move || crate::tools_views::tools_workspace(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::Stats,
+            move || store.main_view.get() != MainView::About,
             move || {
-                let svcs = store.history_services();
-                sharex_nsh_history::stats_panel_with_services(
-                    store.theme,
-                    store.history_items,
-                    svcs.share_stats_snapshot,
-                )
+                view()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h(px(0.0))
+                    .p_5()
+                    .gap_4()
+                    .child(when(
+                        move || store.main_view.get() == MainView::Tasks,
+                        move || crate::main_tasks_view::tasks_workspace(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::ApplicationSettings,
+                        move || crate::settings_app::app_settings_view(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::TaskSettings,
+                        move || crate::settings_views::task_settings_view(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::HotkeySettings,
+                        move || crate::settings_views::hotkey_settings_view(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::DestinationSettings,
+                        move || crate::settings_views::destination_settings_view(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::Tools,
+                        move || crate::tools_views::tools_workspace(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::Stats,
+                        move || {
+                            let svcs = store.history_services();
+                            sharex_nsh_history::stats_panel_with_services(
+                                store.theme,
+                                store.stats_items,
+                                svcs.share_stats_snapshot,
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::Debug,
+                        move || crate::settings_views::debug_view(store),
+                    ))
+                    .child(when(
+                        move || store.main_view.get() == MainView::CustomUploaderSettings,
+                        move || crate::uploaders_views::custom_uploader_settings_view(store),
+                    ))
             },
         ))
-        .child(when(
-            move || store.main_view.get() == MainView::Debug,
-            move || crate::settings_views::debug_view(store),
-        ))
-        .child(when(
-            move || store.main_view.get() == MainView::CustomUploaderSettings,
-            move || crate::uploaders_views::custom_uploader_settings_view(store),
-        ))
 }
 
-fn history_page(store: AppStore) -> impl IntoElement {
-    let services = store.history_services();
-    sharex_nsh_history::history_panel_with_services(
-        store.theme,
-        store.history_items,
-        store.history_image_mode,
-        store.history_settings,
-        store.image_history_settings,
-        services,
-        move |id| store.toggle_history_favorite(id),
-        move |id| store.delete_history_item(id),
-    )
+/// The status bar is one row high whatever is put in it: a message's lines are joined into one.
+fn single_line(message: &str) -> String {
+    message.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-fn status_bar(store: AppStore) -> impl IntoElement {
+pub(crate) fn status_bar(store: AppStore) -> impl IntoElement {
     let t = store.theme;
     view()
         .flex_row()
@@ -1511,157 +1614,23 @@ fn status_bar(store: AppStore) -> impl IntoElement {
         .bg(move || t.bg_toolbar())
         .border_t_1()
         .border_color(move || t.border())
+        .gap_3()
         .child(
-            text(move || store.status_line.get())
-                .text_size(px(12.0))
-                .text_color(move || t.text_secondary()),
+            view().flex_1().min_w_0().overflow_hidden().child(
+                text(move || single_line(&store.status_line.get()))
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(move || t.text_secondary()),
+            ),
         )
         .child(
             text(format!("v{} · NSH", env!("CARGO_PKG_VERSION")))
+                .flex_shrink_0()
                 .text_size(px(12.0))
                 .text_color(move || t.text_secondary()),
         )
-}
-
-/// ShareX About Window (`about_window.rs`: 300px side panel + Team & Links).
-pub(crate) fn about_dialog(store: AppStore) -> impl IntoElement {
-    let t = store.theme;
-    app_window()
-        .id("about")
-        .kind(WindowKind::Dialog)
-        .parent("main")
-        .default_size(size(px(760.0), px(460.0)))
-        .title(move || { let _ = store.theme.language.get(); tr(m::AboutWindow_Title) })
-        .open(move || store.about_open.get())
-        .on_open_change(move |change| {
-            if !change.open {
-                store.about_open.set(false);
-            }
-        })
-        .content(move || {
-            view()
-                .flex_1()
-                .flex_row()
-                .bg(move || t.bg_main())
-                .child(
-                    // Left 300px side panel matching `AboutPanel`
-                    view()
-                        .w(px(300.0))
-                        .p_6()
-                        .gap_4()
-                        .items_center()
-                        .bg(move || t.bg_panel())
-                        .border_r_1()
-                        .border_color(move || t.border())
-                        .children(
-                            crate::desktop_integration::app_icon_src()
-                                .map(|src| nsh_core::element::image(src).w(px(72.0)).h(px(72.0))),
-                        )
-                        .child(
-                            text("ShareX")
-                                .text_size(px(38.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || t.text()),
-                        )
-                        .child(
-                            text(format!("ShareX {} Canary (NSH)", env!("CARGO_PKG_VERSION")))
-                                .text_size(px(15.0))
-                                .text_color(move || t.text_secondary()),
-                        )
-                        .child(
-                            text(move || store.update_status.get())
-                                .text_size(px(12.0))
-                                .text_color(move || t.text_secondary()),
-                        )
-                        .child(action_button(
-                            t,
-                            "Check for Updates",
-                            ActionVariant::Secondary,
-                            move || store.check_updates(),
-                        ))
-                        .child(when(
-                            move || store.update_ready_version.get().is_some(),
-                            move || {
-                                action_button(
-                                    t,
-                                    move || {
-                                        format!(
-                                            "Install & Restart ({})",
-                                            store.update_ready_version.get().unwrap_or_default()
-                                        )
-                                    },
-                                    ActionVariant::Primary,
-                                    move || store.install_and_restart_update(),
-                                )
-                            },
-                        ))
-                        .child(action_button(
-                            t,
-                            tr(m::AboutWindow_PreviewUpdateEffect),
-                            ActionVariant::Primary,
-                            move || store.trigger_restart_fx_preview(),
-                        ))
-                        .child(view().flex_1())
-                        .child(
-                            text(tr(m::AboutWindow_Copyright))
-                                .text_size(px(11.0))
-                                .text_color(move || t.text_secondary()),
-                        ),
-                )
-                .child(
-                    // Right panel: Team & Links
-                    view()
-                        .flex_1()
-                        .p_6()
-                        .gap_3()
-                        .child(section_heading(t, tr(m::AboutWindow_Team)))
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap_3()
-                                .child(action_button(t, "Jaex", ActionVariant::Ghost, move || {
-                                    store.open_external_url("https://github.com/Jaex");
-                                }))
-                                .child(action_button(t, "McoreD", ActionVariant::Ghost, move || {
-                                    store.open_external_url("https://github.com/McoreD");
-                                })),
-                        )
-                        .child(section_heading(t, tr(m::AboutWindow_Links)))
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(action_button(t, tr(m::AboutWindow_Website), ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://getsharex.com");
-                                }))
-                                .child(action_button(t, tr(m::AboutWindow_ProjectPage), ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://github.com/ShareX/ShareX");
-                                }))
-                                .child(action_button(t, tr(m::AboutWindow_Changelog), ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://getsharex.com/changelog");
-                                }))
-                                .child(action_button(t, tr(m::AboutWindow_PrivacyPolicy), ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://getsharex.com/privacy-policy");
-                                }))
-                                .child(action_button(t, tr(m::AboutWindow_Donate), ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://getsharex.com/donate");
-                                }))
-                                .child(action_button(t, "Discord", ActionVariant::Secondary, move || {
-                                    store.open_external_url("https://discord.gg/ShareX");
-                                })),
-                        )
-                        .child(view().flex_1())
-                        .child(
-                            view()
-                                .flex_row()
-                                .justify_end()
-                                .child(action_button(t, tr(sharex_l10n::helpers::OutputBoxWindow_Close), ActionVariant::Secondary, move || {
-                                    store.about_open.set(false);
-                                })),
-                        ),
-                )
-        })
 }
 
 pub(crate) fn update_message_dialog(store: AppStore) -> impl IntoElement {
@@ -1697,10 +1666,41 @@ pub(crate) fn update_message_dialog(store: AppStore) -> impl IntoElement {
                 }
                 None => (String::new(), String::new(), String::new(), false),
             };
+            let has_staged = staged_kind.is_some();
             let is_installer = matches!(
                 staged_kind,
                 Some(crate::updater_service::StagedAction::LaunchInstaller { .. })
             );
+            let mut buttons = view().flex_row().justify_end().gap_2();
+            if has_staged {
+                buttons = buttons.child(action_button(
+                    t,
+                    if is_installer {
+                        tr(m::UpdateMessageWindow_InstallUpdate)
+                    } else {
+                        tr(m::AboutWindow_RestartToUpdate)
+                    },
+                    ActionVariant::Primary,
+                    move || store.install_and_restart_update(),
+                ));
+            }
+            buttons = buttons
+                .child(action_button(
+                    t,
+                    tr(m::UpdateMessageWindow_OpenReleasePage),
+                    if has_staged {
+                        ActionVariant::Secondary
+                    } else {
+                        ActionVariant::Primary
+                    },
+                    move || store.open_update_release_page(),
+                ))
+                .child(action_button(
+                    t,
+                    tr(sharex_l10n::helpers::OutputBoxWindow_Close),
+                    ActionVariant::Secondary,
+                    move || store.update_dialog_open.set(false),
+                ));
             view()
                 .flex_1()
                 .flex_col()
@@ -1751,34 +1751,7 @@ pub(crate) fn update_message_dialog(store: AppStore) -> impl IntoElement {
                             .text_color(move || t.text_secondary())
                     },
                 ))
-                .child(
-                    view()
-                        .flex_row()
-                        .justify_end()
-                        .gap_2()
-                        .child(action_button(
-                            t,
-                            if is_installer {
-                                tr(m::UpdateMessageWindow_InstallUpdate)
-                            } else {
-                                tr(m::UpdateMessageWindow_RestartToUpdate)
-                            },
-                            ActionVariant::Primary,
-                            move || store.install_and_restart_update(),
-                        ))
-                        .child(action_button(
-                            t,
-                            tr(m::UpdateMessageWindow_OpenReleasePage),
-                            ActionVariant::Secondary,
-                            move || store.open_update_release_page(),
-                        ))
-                        .child(action_button(
-                            t,
-                            tr(sharex_l10n::helpers::OutputBoxWindow_Close),
-                            ActionVariant::Secondary,
-                            move || store.update_dialog_open.set(false),
-                        )),
-                )
+                .child(buttons)
         })
 }
 

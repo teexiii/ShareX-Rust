@@ -25,6 +25,7 @@ pub mod task_helpers;
 #[cfg(test)]
 mod test_support;
 pub mod text;
+pub mod upload_policy;
 pub mod watch_folder;
 
 pub use enums::*;

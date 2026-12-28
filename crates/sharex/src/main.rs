@@ -5,10 +5,11 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-mod cli_routes;
+mod cli_ringtone;
+use sharexcli::legacy::{self as cli_routes, is_leading_start_option};
 
 use sharex_ipc::{self as single_instance, sys};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -43,23 +44,6 @@ Options:
 
 Commands:
 ";
-
-pub(crate) fn is_leading_start_option(arg: &str) -> bool {
-    let Some(name) = arg
-        .strip_prefix("--")
-        .or_else(|| arg.strip_prefix('-'))
-        .or_else(|| arg.strip_prefix('/'))
-    else {
-        return false;
-    };
-    name.eq_ignore_ascii_case("portable")
-        || name.eq_ignore_ascii_case("p")
-        || name.eq_ignore_ascii_case("sandbox")
-        || name.eq_ignore_ascii_case("silent")
-        || name.eq_ignore_ascii_case("s")
-        || name.eq_ignore_ascii_case("multi")
-        || name.eq_ignore_ascii_case("m")
-}
 
 fn is_help_request(arg: &str) -> bool {
     matches!(
@@ -113,7 +97,7 @@ fn check_early_exit(args: &[String]) -> Option<i32> {
         || (matches!(first, "instance" | "route" | "upload")
             && rest.get(1).is_some_and(|next| is_help_request(next)))
     {
-        println!("{HELP_HEAD}{}", cli_routes::usage_text());
+        println!("{HELP_HEAD}{}\n  {}", cli_routes::usage_text(), cli_ringtone::USAGE.lines().next().unwrap_or_default());
         return Some(0);
     }
     if is_version_request(first) {
@@ -147,6 +131,12 @@ fn try_diagnose(args: &[String]) -> bool {
     true
 }
 
+/// The log filter without a `RUST_LOG`: information and up, but only warnings and errors from the Linux desktop crates,
+/// which log every D-Bus call and every capture step at info (matching GPUI `crates/sharex/src/main.rs`). `tracing`
+/// gives a span without fields the target `tracing::span` in place of its crate. `RUST_LOG=info` shows them all again.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const DEFAULT_LOG_FILTER: &str = "info,zbus=warn,libwayshot_xcap=warn,tracing::span=warn";
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn init_logger() {
     struct EnvConsole(env_logger::Logger);
@@ -169,8 +159,9 @@ fn init_logger() {
         }
     }
 
-    let mut builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    let mut builder = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER),
+    );
     // suppaftp logs every control line at trace, `PASS <password>` included: its logs never go
     // below info, whatever RUST_LOG says.
     builder.filter_module("suppaftp", sharex_nsh_app::log::LevelFilter::Info);
@@ -196,7 +187,26 @@ fn main() -> impl std::process::Termination {
     if try_diagnose(&raw_args) {
         std::process::exit(0);
     }
-    if let Some(code) = cli_routes::try_run(&raw_args) {
+    let app_paths = sharex_core::paths::AppPaths::app_settings(&raw_args);
+    let extra_ext_dir = if app_paths.portable {
+        app_paths.personal_folder.clone()
+    } else {
+        sharex_core::paths::default_personal_folder()
+    }
+    .join("extensions")
+    .join("destinations");
+    let _destination_extensions =
+        match sharex_destination_extensions::DestinationExtensionRuntime::start_default(Some(&extra_ext_dir)) {
+            Ok(rt) => {
+                rt.install_global();
+                Some(rt)
+            }
+            Err(e) => {
+                eprintln!("warning: destination extension runtime failed to start: {e}");
+                None
+            }
+        };
+    if let Some(code) = cli_ringtone::try_run(&raw_args).or_else(|| cli_routes::try_run(&raw_args)) {
         std::process::exit(code);
     }
 
@@ -222,7 +232,7 @@ fn main() -> impl std::process::Termination {
                 match single_instance::acquire(&loc, &forward_args, token.as_deref()) {
                     Ok(single_instance::Outcome::First(listener)) => {
                         _socket_cleanup = Some(listener.cleanup());
-                        let (tx, rx) = mpsc::channel::<Vec<String>>();
+                        let (tx, rx) = sharex_nsh_app::cli_dispatch::ipc_channel();
                         single_instance::serve(
                             listener,
                             Arc::new(move |req| {
@@ -258,9 +268,9 @@ fn main() -> impl std::process::Termination {
     });
 
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<sharex_nsh_app::App>()),
+        platform::AppSource::Rust(sharex_nsh_app::root()),
         platform::AppOptions {
-            title: "ShareX".to_owned(),
+            title: "ShareX Canary".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.getsharex.ShareX.Canary".to_owned(),
             size: (960, 620),

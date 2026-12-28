@@ -20,6 +20,7 @@ nothing.
 """
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import stat
@@ -70,15 +71,26 @@ class Rule:
 
 # The files of a release directory, in the order the manifest writes them.
 RULES = (
-    Rule("ShareX-*-setup-x64.exe", KIND_INSTALLER, OS_WINDOWS, ARCH_X86_64, "windows-x64-setup", False),
-    Rule("ShareX-*-setup-arm64.exe", KIND_INSTALLER, OS_WINDOWS, ARCH_AARCH64, "windows-arm64-setup", False),
-    Rule("ShareX-*-portable-x64.zip", KIND_SLOT, OS_WINDOWS, ARCH_X86_64, "windows-x64-slot", True),
-    Rule("ShareX-*-portable-arm64.zip", KIND_SLOT, OS_WINDOWS, ARCH_AARCH64, "windows-arm64-slot", True),
-    Rule("ShareX-*-linux-x64.tar.gz", KIND_SLOT, OS_LINUX, ARCH_X86_64, "linux-x64-slot", True),
-    Rule("ShareX-*-linux-arm64.tar.gz", KIND_SLOT, OS_LINUX, ARCH_AARCH64, "linux-arm64-slot", True),
-    Rule("ShareX-*-linux-x64.AppImage", KIND_APPIMAGE, OS_LINUX, ARCH_X86_64, "linux-x64-appimage", False),
-    Rule("ShareX-*-linux-arm64.AppImage", KIND_APPIMAGE, OS_LINUX, ARCH_AARCH64, "linux-arm64-appimage", False),
-    Rule("ShareX-*-macos-arm64.zip", KIND_MACOS_APP, OS_MACOS, ARCH_AARCH64, "macos-arm64-app", True),
+    Rule("ShareX-Canary-*-windows-x64-setup.exe", KIND_INSTALLER, OS_WINDOWS, ARCH_X86_64, "windows-x64-setup", False),
+    Rule("ShareX-Canary-*-windows-arm64-setup.exe", KIND_INSTALLER, OS_WINDOWS, ARCH_AARCH64, "windows-arm64-setup", False),
+    Rule("ShareX-Canary-*-windows-x64-portable.zip", KIND_SLOT, OS_WINDOWS, ARCH_X86_64, "windows-x64-slot", True),
+    Rule("ShareX-Canary-*-windows-arm64-portable.zip", KIND_SLOT, OS_WINDOWS, ARCH_AARCH64, "windows-arm64-slot", True),
+    Rule("ShareX-Canary-*-linux-x64.tar.gz", KIND_SLOT, OS_LINUX, ARCH_X86_64, "linux-x64-slot", True),
+    Rule("ShareX-Canary-*-linux-arm64.tar.gz", KIND_SLOT, OS_LINUX, ARCH_AARCH64, "linux-arm64-slot", True),
+    Rule("ShareX-Canary-*-linux-x64.AppImage", KIND_APPIMAGE, OS_LINUX, ARCH_X86_64, "linux-x64-appimage", False),
+    Rule("ShareX-Canary-*-linux-arm64.AppImage", KIND_APPIMAGE, OS_LINUX, ARCH_AARCH64, "linux-arm64-appimage", False),
+    Rule("ShareX-Canary-*-macos-arm64.zip", KIND_MACOS_APP, OS_MACOS, ARCH_AARCH64, "macos-arm64-app", True),
+)
+
+# Non-manifest files allowed in the release output directory.
+ALLOWED_NON_MANIFEST_PATTERNS = (
+    "ShareX-Canary-*-macos-arm64.dmg",
+    "ShareX-Canary-*-linux-x64.deb",
+    "ShareX-Canary-*-linux-arm64.deb",
+    "ShareX-Canary-*-linux-x64.rpm",
+    "ShareX-Canary-*-linux-arm64.rpm",
+    "RPM-GPG-KEY-*.asc",
+    "sharex-release.json",
 )
 
 
@@ -183,11 +195,18 @@ def describe(path, rule):
 def find_artifacts(directory):
     """Every artifact of a release directory, in a fixed order."""
     artifacts = []
-    for rule in RULES:
-        for path in sorted(directory.glob(rule.pattern)):
-            if not path.is_file():
-                continue
-            artifacts.append(describe(path, rule))
+    for path in sorted(directory.iterdir()):
+        if not path.is_file():
+            continue
+        matched = [rule for rule in RULES if fnmatch.fnmatchcase(path.name, rule.pattern)]
+        if len(matched) == 1:
+            artifacts.append(describe(path, matched[0]))
+        elif len(matched) > 1:
+            raise ManifestError(f"the file {path.name} matches more than one artifact rule")
+        elif any(fnmatch.fnmatchcase(path.name, pattern) for pattern in ALLOWED_NON_MANIFEST_PATTERNS):
+            continue
+        else:
+            raise ManifestError(f"the file {path.name} does not match any ShareX-Canary-* release rule")
     artifacts.sort(key=lambda artifact: (artifact["os"], artifact["arch"], artifact["kind"], artifact["file"]))
     return artifacts
 

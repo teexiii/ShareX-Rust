@@ -5,8 +5,10 @@
 //! changes that document and saves the one path into the config on disk, so the fields the store owns (after
 //! capture, after upload, destinations) are never overwritten.
 
+#[allow(unused_imports)]
+use crate::file_dialog_compat::{OpenDialog, SaveDialog, pick_paths, pick_save_path};
 use nsh_base::{button, input};
-use nsh_core::{file_dialog::OpenDialog, geometry::px, prelude::*};
+use nsh_core::{ geometry::px, prelude::*};
 use serde_json::Value;
 use sharex_core::{HotkeyType, SupportedLanguage, settings::ApplicationConfig, text::enum_description};
 use sharex_icons::app as i;
@@ -548,7 +550,7 @@ const PAGES: &[Page] = &[
     Page { title: m::ApplicationSettingsWindow_Theme, icon: i::PALETTE, body: PageBody::Cards(THEME_PAGE) },
     Page { title: m::ApplicationSettingsWindow_Integration, icon: i::PLUG, body: PageBody::Integration },
     Page { title: m::ApplicationSettingsWindow_Paths, icon: i::FOLDER, body: PageBody::Cards(PATHS) },
-    Page { title: m::ApplicationSettingsWindow_Settings, icon: i::DATABASE_BACKUP, body: PageBody::Cards(SETTINGS) },
+    Page { title: m::ApplicationSettingsWindow_BackupAndReset, icon: i::DATABASE_BACKUP, body: PageBody::Cards(SETTINGS) },
     Page { title: m::ApplicationSettingsWindow_MainWindow, icon: i::MONITOR, body: PageBody::Cards(MAIN_WINDOW) },
     Page { title: m::ApplicationSettingsWindow_ClipboardFormats, icon: i::CLIPBOARD_LIST, body: PageBody::ClipboardFormats },
     Page { title: m::ApplicationSettingsWindow_Upload, icon: i::UPLOAD, body: PageBody::Cards(UPLOAD) },
@@ -626,6 +628,12 @@ pub(crate) fn apply_saved(t: ShareXTheme) {
     apply_theme(t, &doc);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingsSelection {
+    App(usize),
+    Task(usize),
+}
+
 #[derive(Clone, Copy)]
 struct Ctx {
     t: ShareXTheme,
@@ -634,7 +642,7 @@ struct Ctx {
     /// The update check is not disabled by the system's options.
     updates: bool,
     reload: Signal<u64>,
-    current: Signal<usize>,
+    current: Signal<SettingsSelection>,
 }
 
 impl Ctx {
@@ -663,6 +671,9 @@ impl Ctx {
             self.store
                 .disable_upload
                 .set(value.as_bool().unwrap_or(false));
+        }
+        if matches!(path, "AutoCheckUpdate" | "UpdateChannel") {
+            self.store.on_update_settings_changed(path);
         }
     }
 }
@@ -727,8 +738,14 @@ fn pick_folder(title: Key, apply: impl Fn(String) + 'static) {
 
 /// The personal folder the program runs in, or the one the saved path names.
 fn paths_now(personal_text: &str) -> sharex_core::paths::AppPaths {
-    let personal_folder = crate::store_settings::config_dir().unwrap_or_else(|| sharex_core::paths::personal_folder_preview(personal_text, false));
-    sharex_core::paths::AppPaths { personal_folder, portable: false, sandbox: false }
+    let settings = crate::capture_service::process_app_settings();
+    let personal_folder = crate::store_settings::config_dir()
+        .unwrap_or_else(|| sharex_core::paths::personal_folder_preview(personal_text, settings.portable));
+    sharex_core::paths::AppPaths {
+        personal_folder,
+        portable: settings.portable,
+        sandbox: settings.sandbox,
+    }
 }
 
 /// `UpdateScreenshotsFolderPreview`: the screenshots folder with the sub folder pattern, or the error prefix and
@@ -1031,7 +1048,7 @@ fn row_view(p: Ctx, row: Row) -> View {
         Kind::Backup => crate::settings_backup::backup_card(t, p.store, move || {
             let next = serde_json::to_value(load_app_config()).unwrap_or(Value::Null);
             p.doc.set(next);
-            p.current.set(0);
+            p.current.set(SettingsSelection::App(0));
             p.reload.update(|n| *n += 1);
         }),
         Kind::PrintSettings => view().flex_row().py_1().child(action_button(
@@ -1196,7 +1213,8 @@ fn personal_folder_view(t: ShareXTheme) -> View {
     let file = sharex_core::paths::personal_path_config_file();
     let text = signal(sharex_core::paths::read_personal_path_config(&file));
     let notice = signal(String::new());
-    let preview = move || sharex_core::paths::personal_folder_preview(&text.get(), false);
+    let portable = crate::capture_service::process_app_settings().portable;
+    let preview = move || sharex_core::paths::personal_folder_preview(&text.get(), portable);
     let store = {
         let file = file.clone();
         move |v: String| {
@@ -1305,15 +1323,54 @@ fn card_view(p: Ctx, page_title: &'static str, c: &'static Card, terms: &[String
     body
 }
 
-/// Application settings page: the pages of the GPUI window, a navigation column with search box over the page shown.
+fn any_app_page_matches_terms(terms: &[String], updates: bool) -> bool {
+    PAGES.iter().any(|pg| page_matches_terms(pg, terms, updates))
+}
+
+fn any_task_tab_matches_terms(terms: &[String]) -> bool {
+    crate::settings_task_pages::PAGES
+        .iter()
+        .enumerate()
+        .any(|(idx, tab)| crate::settings_task::task_tab_matches_terms(idx, tab, terms))
+}
+
+fn selection_matches_terms(sel: SettingsSelection, terms: &[String], updates: bool) -> bool {
+    match sel {
+        SettingsSelection::App(i) => PAGES.get(i).is_some_and(|pg| page_matches_terms(pg, terms, updates)),
+        SettingsSelection::Task(i) => crate::settings_task_pages::PAGES
+            .get(i)
+            .is_some_and(|tab| crate::settings_task::task_tab_matches_terms(i, tab, terms)),
+    }
+}
+
+fn first_matching_selection(terms: &[String], updates: bool) -> Option<SettingsSelection> {
+    for (i, pg) in PAGES.iter().enumerate() {
+        if page_matches_terms(pg, terms, updates) {
+            return Some(SettingsSelection::App(i));
+        }
+    }
+    for (i, tab) in crate::settings_task_pages::PAGES.iter().enumerate() {
+        if crate::settings_task::task_tab_matches_terms(i, tab, terms) {
+            return Some(SettingsSelection::Task(i));
+        }
+    }
+    None
+}
+
+/// Application settings page: two top-level peer groups ("Application" and "Default task settings")
+/// sharing one navigation column and search box over the page shown.
 pub(crate) fn app_settings_view(store: AppStore) -> impl IntoElement {
     let t = store.theme;
     let config = load_app_config();
     let doc = signal(serde_json::to_value(&config).unwrap_or(Value::Null));
-    let current = signal(0usize);
+    let current = signal(SettingsSelection::App(0));
+    let app_expanded = signal(true);
+    let task_expanded = signal(true);
     let search_query = signal(String::new());
     let reload = signal(0u64);
     let p = Ctx { t, store, doc, updates: !config.disable_update_check(), reload, current };
+    let ts = crate::settings_task::default_task_ctx(store);
+    let task_pages = crate::settings_task_pages::PAGES;
 
     let search_box = input()
         .value(move || search_query.get())
@@ -1322,11 +1379,13 @@ pub(crate) fn app_settings_view(store: AppStore) -> impl IntoElement {
             search_query.set(owned.clone());
             let terms = search_terms(&owned);
             let cur = current.get_untracked();
-            if !page_matches_terms(&PAGES[cur], &terms, p.updates)
-                && let Some(first_match) = PAGES
-                    .iter()
-                    .position(|pg| page_matches_terms(pg, &terms, p.updates))
+            if !selection_matches_terms(cur, &terms, p.updates)
+                && let Some(first_match) = first_matching_selection(&terms, p.updates)
             {
+                match first_match {
+                    SettingsSelection::App(_) => app_expanded.set(true),
+                    SettingsSelection::Task(_) => task_expanded.set(true),
+                }
                 current.set(first_match);
             }
         })
@@ -1342,15 +1401,57 @@ pub(crate) fn app_settings_view(store: AppStore) -> impl IntoElement {
 
     let mut nav_list = view().gap_1();
     let mut body = view().flex_1().gap_4();
+
+    // Top-level group 1: Application
+    nav_list = nav_list.child(when(
+        move || {
+            let q = search_query.get();
+            let terms = search_terms(&q);
+            terms.is_empty() || any_app_page_matches_terms(&terms, p.updates)
+        },
+        move || {
+            nav_item(
+                t,
+                tr(m::ApplicationSettingsWindow_Application),
+                i::SETTINGS,
+                true,
+                move || matches!(current.get(), SettingsSelection::App(_)),
+                move || {
+                    let next = !app_expanded.get_untracked();
+                    app_expanded.set(next);
+                    if next && !matches!(current.get_untracked(), SettingsSelection::App(_)) {
+                        current.set(SettingsSelection::App(0));
+                    }
+                },
+            )
+        },
+    ));
     for (n, page) in PAGES.iter().enumerate() {
         nav_list = nav_list.child(when(
             move || {
                 let q = search_query.get();
-                page_matches_terms(page, &search_terms(&q), p.updates)
+                let terms = search_terms(&q);
+                let show_group = app_expanded.get() || !terms.is_empty();
+                show_group && page_matches_terms(page, &terms, p.updates)
             },
-            move || nav_item(t, tr(page.title), page.icon, false, move || current.get() == n, move || current.set(n)),
+            move || {
+                view()
+                    .flex_row()
+                    .child(view().w(px(12.0)).flex_shrink_0())
+                    .child(view().flex_1().child(nav_item(
+                        t,
+                        tr(page.title),
+                        page.icon,
+                        false,
+                        move || current.get() == SettingsSelection::App(n),
+                        move || {
+                            app_expanded.set(true);
+                            current.set(SettingsSelection::App(n));
+                        },
+                    )))
+            },
         ));
-        body = body.child(when(move || current.get() == n, move || {
+        body = body.child(when(move || current.get() == SettingsSelection::App(n), move || {
             let _ = reload.get();
             let q = search_query.get();
             let terms = search_terms(&q);
@@ -1374,14 +1475,78 @@ pub(crate) fn app_settings_view(store: AppStore) -> impl IntoElement {
         }));
     }
 
+    // Top-level group 2: Default task settings (peer to Application, sharing the same search)
+    nav_list = nav_list.child(when(
+        move || {
+            let q = search_query.get();
+            let terms = search_terms(&q);
+            terms.is_empty() || any_task_tab_matches_terms(&terms)
+        },
+        move || {
+            nav_item(
+                t,
+                tr(m::ApplicationSettingsWindow_DefaultTaskSettings),
+                i::SLIDERS,
+                true,
+                move || matches!(current.get(), SettingsSelection::Task(_)),
+                move || {
+                    let next = !task_expanded.get_untracked();
+                    task_expanded.set(next);
+                    if next && !matches!(current.get_untracked(), SettingsSelection::Task(_)) {
+                        current.set(SettingsSelection::Task(0));
+                    }
+                },
+            )
+        },
+    ));
+    for (idx, tab) in task_pages.iter().enumerate() {
+        nav_list = nav_list.child(when(
+            move || {
+                let q = search_query.get();
+                let terms = search_terms(&q);
+                let show_group = task_expanded.get() || !terms.is_empty();
+                show_group && crate::settings_task::task_tab_matches_terms(idx, tab, &terms)
+            },
+            move || {
+                let indent = if tab.level > 0 { 24.0 } else { 12.0 };
+                view()
+                    .flex_row()
+                    .child(view().w(px(indent)).flex_shrink_0())
+                    .child(view().flex_1().child(nav_item(
+                        t,
+                        tr(tab.title),
+                        tab.icon,
+                        false,
+                        move || current.get() == SettingsSelection::Task(idx),
+                        move || {
+                            task_expanded.set(true);
+                            current.set(SettingsSelection::Task(idx));
+                        },
+                    )))
+            },
+        ));
+        body = body.child(when(move || current.get() == SettingsSelection::Task(idx), move || {
+            let _ = reload.get();
+            let q = search_query.get();
+            let terms = search_terms(&q);
+            crate::settings_task::render_default_task_tab(store, ts, idx, tab, &terms)
+        }));
+    }
+
     let nav = view().gap_2().w(px(220.0)).flex_shrink_0().child(search_box).child(nav_list);
 
-    scroll().flex_1().child(
-        view()
-            .gap_4()
-            .child(section_heading(t, tr(m::MainMenuBuilder_ApplicationSettings).trim_end_matches("...").trim_end_matches('…').to_owned()))
-            .child(view().flex_row().gap_4().child(nav).child(body)),
-    )
+    view()
+        .flex_1()
+        .relative()
+        .child(
+            scroll().flex_1().child(
+                view()
+                    .gap_4()
+                    .child(section_heading(t, tr(m::MainMenuBuilder_ApplicationSettings).trim_end_matches("...").trim_end_matches('…').to_owned()))
+                    .child(view().flex_row().gap_4().items_start().child(nav).child(body)),
+            ),
+        )
+        .child(crate::settings_task::toolbar_customize_overlay(t, ts))
 }
 
 #[cfg(test)]
@@ -1447,8 +1612,21 @@ mod tests {
         let terms = search_terms("proxy port");
         assert!(page_matches_terms(&PAGES[10], &terms, true));
         assert!(!page_matches_terms(&PAGES[0], &terms, true));
+        assert_eq!(first_matching_selection(&terms, true), Some(SettingsSelection::App(10)));
 
         let lang_terms = search_terms("language");
         assert!(page_matches_terms(&PAGES[0], &lang_terms, true));
+        assert_eq!(first_matching_selection(&lang_terms, true), Some(SettingsSelection::App(0)));
+
+        // Shared search also matches Default task settings tabs and their controls.
+        let mag_terms = search_terms("magnifier");
+        assert!(any_task_tab_matches_terms(&mag_terms));
+        assert_eq!(first_matching_selection(&mag_terms, true), Some(SettingsSelection::Task(6)));
+
+        let jpeg_terms = search_terms("jpeg quality");
+        assert_eq!(first_matching_selection(&jpeg_terms, true), Some(SettingsSelection::Task(2)));
+
+        let after_cap_terms = search_terms("after capture");
+        assert_eq!(first_matching_selection(&after_cap_terms, true), Some(SettingsSelection::Task(0)));
     }
 }

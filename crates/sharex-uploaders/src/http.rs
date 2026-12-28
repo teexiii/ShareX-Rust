@@ -674,6 +674,11 @@ fn parse_proxy_url(url: &str) -> Option<ProxyUrlParts> {
 /// headers go, with the `.` and `..` segments resolved as `Url::join` normalizes them. Absolute
 /// URLs pass, `//host` keeps the scheme, `/path` joins the authority, a query joins the path and a
 /// fragment is dropped; anything else replaces the last path segment.
+/// Resolves a `Location` header relative to `current` and normalizes dot segments.
+pub fn resolve_location_url(current: &str, location: &str) -> String {
+    resolve_location(current, location)
+}
+
 fn resolve_location(current: &str, location: &str) -> String {
     normalize_url_path(&resolve_location_raw(current, location))
 }
@@ -1044,7 +1049,26 @@ pub fn send_with_timeout(job: &Job, method: Method, url: &str, headers: &[(Strin
     Ok(info)
 }
 
+/// Sends a single HTTP request without following redirects, with a strict response size limit and timeout,
+/// through the job's proxy settings. Used by callers that enforce their own redirect target policy.
+pub fn send_no_redirect_limited(
+    job: &Job,
+    method: Method,
+    url: &str,
+    headers: &[(String, String)],
+    max_bytes: usize,
+    timeout: Duration,
+) -> anyhow::Result<ResponseInfo> {
+    send_once_limited(job, method, url, headers, Body::None, false, Some(timeout), max_bytes as u64)
+}
+
 fn send_once(job: &Job, method: Method, url: &str, headers: &[(String, String)], body: Body, follow: bool, timeout: Option<Duration>) -> anyhow::Result<ResponseInfo> {
+    const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+    send_once_limited(job, method, url, headers, body, follow, timeout, MAX_RESPONSE)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_once_limited(job: &Job, method: Method, url: &str, headers: &[(String, String)], body: Body, follow: bool, timeout: Option<Duration>, max_response: u64) -> anyhow::Result<ResponseInfo> {
     let proxy_url = job.proxy.as_ref().and_then(|p| p.url_for(url));
     let client = agent(proxy_url.as_deref(), follow, timeout)?;
     if let Some(relay) = &client.relay {
@@ -1135,11 +1159,15 @@ fn send_once(job: &Job, method: Method, url: &str, headers: &[(String, String)],
         bytes: Vec::new(),
     };
     // One byte past the limit tells a longer response from one that fits, which would otherwise be parsed cut short.
-    const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
+    if let Some(len) = info.header("content-length").and_then(|v| v.parse::<u64>().ok())
+        && len > max_response
+    {
+        anyhow::bail!("Response exceeds maximum allowed size of {max_response} bytes ({len} bytes).");
+    }
     let mut bytes = Vec::new();
-    response.into_reader().take(MAX_RESPONSE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_RESPONSE {
-        anyhow::bail!("Response exceeds maximum allowed size of {MAX_RESPONSE} bytes.");
+    response.into_reader().take(max_response + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_response {
+        anyhow::bail!("Response exceeds maximum allowed size of {max_response} bytes.");
     }
     let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(ResponseInfo { text, bytes, ..info })

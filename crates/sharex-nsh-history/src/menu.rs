@@ -7,7 +7,7 @@ use sharex_icons::{IconPack, app as i, svg_source};
 use sharex_l10n::{history as s, tr};
 use std::path::Path;
 
-use crate::{HistoryServices, file_exists, is_image, is_text, is_video};
+use crate::{HistoryServices, file_exists, is_audio, is_image, is_text, is_video};
 
 /// Context-menu / keyboard commands emitted by History & Image History.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +55,8 @@ pub enum Handoff {
     UploadFile,
     EditImage,
     EditImageInPhotoEditor,
+    EditVideo,
+    EditAudio,
     TrimVideo,
     TrimAnimatedGif,
     PinToScreen,
@@ -62,11 +64,13 @@ pub enum Handoff {
 }
 
 impl Handoff {
-    pub const ALL: [Handoff; 8] = [
+    pub const ALL: [Handoff; 10] = [
         Handoff::ShowImagePreview,
         Handoff::UploadFile,
         Handoff::EditImage,
         Handoff::EditImageInPhotoEditor,
+        Handoff::EditVideo,
+        Handoff::EditAudio,
         Handoff::TrimVideo,
         Handoff::TrimAnimatedGif,
         Handoff::PinToScreen,
@@ -79,6 +83,8 @@ impl Handoff {
             Handoff::UploadFile => s::HistoryWindows_Upload_file,
             Handoff::EditImage => s::HistoryWindows_Edit_image,
             Handoff::EditImageInPhotoEditor => s::HistoryWindows_EditImageInPhotoEditor,
+            Handoff::EditVideo => sharex_l10n::video_editor::EditVideo,
+            Handoff::EditAudio => sharex_l10n::audio_editor::EditAudio,
             Handoff::TrimVideo => s::HistoryWindows_TrimVideo,
             Handoff::TrimAnimatedGif => s::HistoryWindows_TrimAnimatedGif,
             Handoff::PinToScreen => s::HistoryWindows_Pin_to_screen,
@@ -92,6 +98,8 @@ impl Handoff {
             Handoff::UploadFile => i::UPLOAD,
             Handoff::EditImage => i::IMAGE_EDITOR,
             Handoff::EditImageInPhotoEditor => i::LAYERS,
+            Handoff::EditVideo => i::FILM,
+            Handoff::EditAudio => i::AUDIO,
             Handoff::TrimVideo | Handoff::TrimAnimatedGif => i::SCISSORS,
             Handoff::PinToScreen => i::PIN,
             Handoff::AnalyzeImage => i::INSPECT_WINDOW,
@@ -140,6 +148,8 @@ impl Handoff {
             Handoff::UploadFile => svc.upload_file.clone(),
             Handoff::EditImage => svc.edit_image.clone(),
             Handoff::EditImageInPhotoEditor => svc.edit_image_in_photo_editor.clone(),
+            Handoff::EditVideo => svc.edit_video.clone(),
+            Handoff::EditAudio => svc.edit_audio.clone(),
             Handoff::TrimVideo => svc.trim_video.clone(),
             Handoff::TrimAnimatedGif => svc.trim_animated_gif.clone(),
             Handoff::PinToScreen => svc.pin_to_screen.clone(),
@@ -151,7 +161,8 @@ impl Handoff {
         file_exists(path)
             && match self {
                 Handoff::UploadFile => true,
-                Handoff::TrimVideo => is_video(path),
+                Handoff::EditVideo | Handoff::TrimVideo => is_video(path),
+                Handoff::EditAudio => is_audio(path),
                 Handoff::TrimAnimatedGif => Path::new(path)
                     .extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("gif")),
@@ -650,6 +661,8 @@ mod tests {
             upload_file: noop(),
             edit_image: noop(),
             edit_image_in_photo_editor: noop(),
+            edit_video: noop(),
+            edit_audio: noop(),
             trim_video: noop(),
             trim_animated_gif: noop(),
             pin_to_screen: noop(),
@@ -674,7 +687,7 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            for f in ["shot.png", "anim.GIF", "clip.mp4", "notes.txt"] {
+            for f in ["shot.png", "anim.GIF", "clip.mp4", "song.m4a", "notes.txt"] {
                 std::fs::write(dir.join(f), b"x").unwrap();
             }
             Files { dir }
@@ -721,7 +734,8 @@ mod tests {
                 AnalyzeImage
             ]
         );
-        assert_eq!(shown("clip.mp4"), vec![UploadFile, TrimVideo]);
+        assert_eq!(shown("clip.mp4"), vec![UploadFile, EditVideo, TrimVideo]);
+        assert_eq!(shown("song.m4a"), vec![UploadFile, EditAudio]);
         assert_eq!(shown("notes.txt"), vec![UploadFile]);
         assert_eq!(shown("missing.png"), Vec::<Handoff>::new());
         assert_eq!(handoffs(Some(""), false, &svc), Vec::<Handoff>::new());
@@ -744,7 +758,7 @@ mod tests {
         );
         assert_eq!(
             handoffs(Some(&files.path("clip.mp4")), true, &svc),
-            vec![UploadFile, TrimVideo]
+            vec![UploadFile, EditVideo, TrimVideo]
         );
     }
 
@@ -782,6 +796,8 @@ mod tests {
         assert!(!UploadFile.accepts(&files.path("missing.txt")));
         assert!(!EditImage.accepts(&files.path("clip.mp4")));
         assert!(PinToScreen.accepts(&files.path("anim.GIF")));
+        assert!(EditVideo.accepts(&files.path("clip.mp4")));
+        assert!(!EditVideo.accepts(&files.path("shot.png")));
         assert!(!TrimVideo.accepts(&files.path("shot.png")));
         assert!(!TrimAnimatedGif.accepts(&files.path("shot.png")));
         assert!(TrimAnimatedGif.accepts(&files.path("anim.GIF")));
@@ -796,6 +812,8 @@ mod tests {
                 None,
                 Some("Ctrl+U"),
                 Some("Ctrl+E"),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -815,6 +833,8 @@ mod tests {
                 i::UPLOAD,
                 i::IMAGE_EDITOR,
                 i::LAYERS,
+                i::FILM,
+                i::AUDIO,
                 i::SCISSORS,
                 i::SCISSORS,
                 i::PIN,

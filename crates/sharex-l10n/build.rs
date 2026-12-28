@@ -14,6 +14,7 @@ use std::{
 /// Rust module name and what the catalog holds: most began as the RESX catalog of a ShareX project
 /// (`<Project>/Localization/Strings.resx`).
 const CATALOGS: &[(&str, &str)] = &[
+    ("audio_editor", "Strings of the Audio editor, which only the Rust app has"),
     ("helpers", "Strings of `ShareX.HelpersLib/Localization`"),
     ("history", "Strings of `ShareX.HistoryLib/Localization`"),
     ("image_editor", "Strings of `ShareX.ImageEditor/Localization`"),
@@ -28,6 +29,7 @@ const CATALOGS: &[(&str, &str)] = &[
          the C# app's own catalog (`ShareX.Avalonia/Localization`)",
     ),
     ("uploaders", "Strings of `ShareX.UploadersLib/Localization`"),
+    ("video_editor", "Strings of the Video editor, which only the Rust app has"),
 ];
 
 /// The `{0}`, `{1:N2}` ... placeholders of a string: a translation must have the same ones as English, or
