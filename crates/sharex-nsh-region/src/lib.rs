@@ -959,6 +959,7 @@ pub fn region_overlay_window_with_options(
             toast.set(Some(ToastNotification {
                 icon: Some(ia::CLIPBOARD),
                 text: tr(ed::MainViewModel_ImageCopiedToClipboard).to_owned(),
+                copy_path: None,
             }));
             let _ = set_timeout(Duration::from_secs(3), move || toast.set(None));
         };
@@ -2389,7 +2390,7 @@ pub fn region_overlay_window_with_options(
                         .child(crosshair_reticle)
                         .child(toolbar_block)
                         .child(hud_bar)
-                        .child(when(move || show_hud, move || toast_overlay(theme, toast)))
+                        .child(when(move || show_hud, move || toast_overlay(theme, toast, |_| ())))
                 });
                 container = container.child(win);
             }
