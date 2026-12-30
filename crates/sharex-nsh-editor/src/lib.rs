@@ -1190,7 +1190,47 @@ pub fn editor_window(
         toast.set(Some(ToastNotification {
             icon: icon_key,
             text: msg,
+            copy_path: None,
         }));
+    };
+
+    // Shows where the image was saved; clicking the toast copies that path.
+    let show_saved_toast = move |path: &std::path::Path| {
+        toast.set(Some(ToastNotification {
+            icon: Some(ia::SAVE),
+            text: format_file_path_notification(tr(s::MainViewModel_ImageSavedToFile), path),
+            copy_path: Some(path.to_path_buf()),
+        }));
+        // A new image has a path only now: refresh the toolbar's copy file path button.
+        editor_ver.update(|v| *v += 1);
+    };
+
+    let copy_file_path = move |path: PathBuf| {
+        let shown = path.display().to_string();
+        if !path.exists() {
+            show_toast(
+                Some(ia::CIRCLE_X),
+                tr(s::EditorView_FileNoLongerExistsFormat).replace("{0}", &shown),
+            );
+            return;
+        }
+        if !is_headless()
+            && let Err(e) = sharex_core::clipboard::copy_text(&shown)
+        {
+            show_toast(Some(ia::CIRCLE_X), e.to_string());
+            return;
+        }
+        show_toast(
+            Some(sharex_icons::app::FILE_PATH),
+            format_file_path_notification(tr(s::MainViewModel_FilePathCopiedToClipboard), &path),
+        );
+    };
+
+    let copy_session_path = move || {
+        let path = session.with(|c| c.borrow().as_ref().and_then(|st| st.file_path.clone()));
+        if let Some(path) = path {
+            copy_file_path(path);
+        }
     };
 
     let sync_visible_rect = move || {
@@ -1726,13 +1766,7 @@ pub fn editor_window(
                                 }
                             });
                             if !auto_close {
-                                show_toast(
-                                    Some(ia::SAVE),
-                                    format_file_path_notification(
-                                        tr(s::MainViewModel_ImageSavedToFile),
-                                        &p,
-                                    ),
-                                );
+                                show_saved_toast(&p);
                             }
                             if auto_close {
                                 close_now();
@@ -1759,13 +1793,7 @@ pub fn editor_window(
                                 }
                             });
                             if !auto_close {
-                                show_toast(
-                                    Some(ia::SAVE),
-                                    format_file_path_notification(
-                                        tr(s::MainViewModel_ImageSavedToFile),
-                                        &p,
-                                    ),
-                                );
+                                show_saved_toast(&p);
                             }
                             if auto_close {
                                 close_now();
@@ -1792,13 +1820,7 @@ pub fn editor_window(
                     }
                 });
                 if !auto_close {
-                    show_toast(
-                        Some(ia::SAVE),
-                        format_file_path_notification(
-                            tr(s::MainViewModel_ImageSavedToFile),
-                            &existing,
-                        ),
-                    );
+                    show_saved_toast(&existing);
                 }
                 if auto_close {
                     close_now();
@@ -1826,13 +1848,7 @@ pub fn editor_window(
                             }
                         });
                         if !auto_close {
-                            show_toast(
-                                Some(ia::SAVE),
-                                format_file_path_notification(
-                                    tr(s::MainViewModel_ImageSavedToFile),
-                                    &existing,
-                                ),
-                            );
+                            show_saved_toast(&existing);
                         }
                         if auto_close {
                             close_now();
@@ -1878,13 +1894,7 @@ pub fn editor_window(
                     }
                 });
                 if !auto_close {
-                    show_toast(
-                        Some(ia::SAVE),
-                        format_file_path_notification(
-                            tr(s::MainViewModel_ImageSavedToFile),
-                            &dest,
-                        ),
-                    );
+                    show_saved_toast(&dest);
                 }
                 if auto_close {
                     close_now();
@@ -3321,6 +3331,12 @@ pub fn editor_window(
                             move || {
                                 let _ = editor_ver.get();
                                 session.with(|c| {
+                                    c.borrow().as_ref().is_some_and(|st| st.file_path.is_some())
+                                })
+                            },
+                            move || {
+                                let _ = editor_ver.get();
+                                session.with(|c| {
                                     c.borrow().as_ref().is_some_and(|st| st.editor.can_undo())
                                 })
                             },
@@ -3339,6 +3355,7 @@ pub fn editor_window(
                             copy_image,
                             move || save_image(false),
                             move || save_image(true),
+                            copy_session_path,
                             move || hand_to_host(HostAction::Pin),
                             move || hand_to_host(HostAction::Print),
                             move || hand_to_host(HostAction::Upload),
@@ -3982,7 +3999,7 @@ pub fn editor_window(
                         )
                         .child(right_effect_sidebar),
                 )
-                .child(toast_overlay(theme, toast))
+                .child(toast_overlay(theme, toast, copy_file_path))
                 .child(crop_confirm_bar(
                     theme,
                     move || {

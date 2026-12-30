@@ -51,6 +51,8 @@ pub fn exit_answer_for_key(key: &str, typed: Option<&str>, yes: &str, no: &str) 
 pub struct ToastNotification {
     pub icon: Option<&'static str>,
     pub text: String,
+    /// The file the toast is about: a click copies its path instead of only dismissing the toast.
+    pub copy_path: Option<PathBuf>,
 }
 
 /// Placement choices in `InsertImageDialogView`.
@@ -167,10 +169,11 @@ pub fn build_context_menu_items(
     ]
 }
 
-/// Bottom-centered toast banner (`Border.app-toast`), click to dismiss.
+/// Bottom-centered toast banner (`Border.app-toast`), click to dismiss, or to copy the path of the file it is about.
 pub fn toast_overlay(
     t: ShareXTheme,
     toast: Signal<Option<ToastNotification>>,
+    on_copy_path: impl Fn(PathBuf) + Copy + 'static,
 ) -> impl IntoElement {
     when(
         move || toast.with(Option::is_some),
@@ -185,7 +188,13 @@ pub fn toast_overlay(
                 .child(
                     button()
                         .test_id("toast-overlay")
-                        .on_press(move || toast.set(None))
+                        .on_press(move || {
+                            let path = toast.with_untracked(|n| n.as_ref().and_then(|v| v.copy_path.clone()));
+                            toast.set(None);
+                            if let Some(path) = path {
+                                on_copy_path(path);
+                            }
+                        })
                         .px_4()
                         .py_2()
                         .rounded(px(8.0))
@@ -212,7 +221,17 @@ pub fn toast_overlay(
                             })
                             .text_size(px(13.0))
                             .text_color(move || t.text()),
-                        ),
+                        )
+                        .child(when(
+                            move || toast.with(|n| n.as_ref().is_some_and(|v| v.copy_path.is_some())),
+                            move || {
+                                view()
+                                    .test_id("toast-copy-path")
+                                    .text_color(move || t.text_secondary())
+                                    .tooltip(sharex_nsh_ui::styled_tooltip(t, tr(s::EditorView_Copyfilepath)))
+                                    .child(icon(i::FILE_PATH, 18.0))
+                            },
+                        )),
                 )
         },
     )

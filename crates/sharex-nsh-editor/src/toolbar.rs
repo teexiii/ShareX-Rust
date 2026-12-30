@@ -2059,6 +2059,7 @@ pub fn bottom_toolbar(
     has_pin: bool,
     has_print: bool,
     has_upload: bool,
+    has_file_path: impl Fn() -> bool + Copy + 'static,
     can_undo: impl Fn() -> bool + Copy + 'static,
     can_redo: impl Fn() -> bool + Copy + 'static,
     on_undo: impl Fn() + Copy + 'static,
@@ -2070,6 +2071,7 @@ pub fn bottom_toolbar(
     on_copy: impl Fn() + Copy + 'static,
     on_save: impl Fn() + Copy + 'static,
     on_save_as: impl Fn() + Copy + 'static,
+    on_copy_path: impl Fn() + Copy + 'static,
     on_pin: impl Fn() + Copy + 'static,
     on_print: impl Fn() + Copy + 'static,
     on_upload: impl Fn() + Copy + 'static,
@@ -2215,6 +2217,41 @@ pub fn bottom_toolbar(
                     .child(icon(icon_key, 20.0)),
             )
     };
+
+    // Reactive, unlike the other actions: saving a new image gives it a path while the toolbar is open.
+    let copy_path_tip = tr(s::EditorView_Copyfilepath);
+    let copy_path_btn = button()
+        .test_id("copy-file-path")
+        .on_press(move || {
+            if has_file_path() {
+                on_copy_path();
+            }
+        })
+        .disabled(move || !has_file_path())
+        .accessibility_label(copy_path_tip)
+        .size(px(40.0))
+        .rounded(px(4.0))
+        .items_center()
+        .justify_center()
+        .bg(move || {
+            if has_file_path() {
+                t.control_bg()
+            } else {
+                Hsla::transparent_black()
+            }
+        })
+        .tooltip(sharex_nsh_ui::styled_tooltip(t, copy_path_tip))
+        .child(
+            view()
+                .text_color(move || {
+                    if has_file_path() {
+                        t.text()
+                    } else {
+                        t.text_secondary()
+                    }
+                })
+                .child(icon(sharex_icons::app::FILE_PATH, 20.0)),
+        );
 
     let continue_tip = if continue_workflow {
         tr(s::MainViewModel_ContinueEnter)
@@ -2371,6 +2408,7 @@ pub fn bottom_toolbar(
             false,
             Box::new(on_save_as),
         ))
+        .child(copy_path_btn)
         .child(action_btn(
             ia::PIN,
             tr(s::EditorView_PinimagetoscreenCtrlP),

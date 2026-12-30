@@ -508,3 +508,80 @@ fn replacing_session_while_open_refreshes_canvas_and_layers() {
     assert_eq!(saved.dimensions(), (500, 300));
     assert_eq!(diff_pixel_count(&replacement, &saved), 0);
 }
+
+/// The file `CopyPathHost` edits. Computed, not passed in a thread local: the app runs on its own thread.
+fn copy_path_file() -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("sharex-editor-copy-path-{}", std::process::id()))
+        .join("edited.png")
+}
+
+#[component]
+fn CopyPathHost() -> impl IntoElement {
+    copy_path_editor(Some(copy_path_file()))
+}
+
+#[component]
+fn UnsavedImageHost() -> impl IntoElement {
+    copy_path_editor(None)
+}
+
+fn copy_path_editor(path: Option<std::path::PathBuf>) -> impl IntoElement {
+    let theme = ShareXTheme::new(true);
+    let open = signal(true);
+    let sess = EditorSession::with_options(
+        gradient_image(320, 240),
+        path,
+        EditorOptions { auto_close_editor_on_task: false, ..EditorOptions::default() },
+        EditorConfig::default(),
+    );
+    let stored_sess = stored(RefCell::new(Some(sess)));
+    let rendered = signal(None);
+    let tool = signal(EditorTool::Rectangle);
+    view()
+        .flex_1()
+        .relative()
+        .child(editor_window(theme, open, stored_sess, rendered, tool, |_| {}, || {}))
+}
+
+#[test]
+fn saved_toast_and_toolbar_button_copy_the_file_path() {
+    let file = copy_path_file();
+    let dir = file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut app = start_headless(Root::of::<CopyPathHost>());
+
+    // Nothing is at the path yet, so there is nothing to copy.
+    app.press("id:copy-file-path").unwrap();
+    app.settle();
+    let missing = format!("The file no longer exists.\n{}", file.display());
+    assert!(app.screen().layout(&format!("text:{missing}")).unwrap().is_some());
+    assert!(app.screen().layout("id:toast-copy-path").unwrap().is_none());
+
+    app.press("role:button[/^Save image \\(/]").unwrap();
+    app.settle();
+    assert!(file.exists());
+    assert!(app.screen().layout("id:toast-copy-path").unwrap().is_some());
+
+    // Clicking the saved toast copies the path and says so; that second toast only dismisses.
+    let copied = format!("text:File path copied to clipboard.\nFile path: {}", file.display());
+    app.press("id:toast-overlay").unwrap();
+    app.settle();
+    assert!(app.screen().layout(&copied).unwrap().is_some());
+    assert!(app.screen().layout("id:toast-copy-path").unwrap().is_none());
+    app.press("id:toast-overlay").unwrap();
+    app.settle();
+    assert!(app.screen().layout("id:toast-overlay").unwrap().is_none());
+
+    app.press("id:copy-file-path").unwrap();
+    app.settle();
+    assert!(app.screen().layout(&copied).unwrap().is_some());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn copy_file_path_button_is_disabled_for_an_unsaved_image() {
+    let mut app = start_headless(Root::of::<UnsavedImageHost>());
+    let error = app.press("id:copy-file-path").unwrap_err().to_string();
+    assert!(error.contains("is disabled"), "{error}");
+}

@@ -15,6 +15,7 @@ All notable user-facing changes to ShareX Canary are documented here. Each relea
 ### Highlights
 
 - **Image effects browser:** Added "Browse effects..." to find, preview and load effects from getsharex.com, and "Import..." to load `.sxie` image effect packages.
+- **Copy file path in the Image Editor:** Added a "Copy file path" button to the bottom toolbar. After saving, click the message that shows where the image was saved to copy its path.
 - **Share logs:** Added "Share logs..." to send recent logs to the ShareX team. You can review the report or save a copy first. Logs are uploaded only when you press Send.
 - Portable builds (with a `Portable` file beside the executable/launcher or `-portable`/`-p`) now keep settings, history, screenshots, and user extensions in their own `ShareX/` folder instead of sharing `%LOCALAPPDATA%\sharex-canary` with installed copies.
 - The update dialog now explains why automatic update staging failed and includes a **Retry** button, while skipping artifact downloads when slot preconditions fail.
