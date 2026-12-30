@@ -10,6 +10,46 @@ use std::sync::Arc;
 
 use crate::{capture_service, store::AppStore};
 
+/// `AdvancedSettings.AutoClearClipboard`: an upload job clears the clipboard when it
+/// starts, as C# `WorkerTask.DoThreadJob` does, before the after-capture jobs copy
+/// their results there. Manual uploads carry no task settings, so they never clear it.
+fn should_clear_clipboard(task: Option<&TaskSettings>) -> bool {
+    task.is_some_and(|task| task.advanced().auto_clear_clipboard)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLIPBOARD_EVENTS: std::cell::RefCell<Vec<&'static str>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_clipboard_event(event: &'static str) {
+    CLIPBOARD_EVENTS.with(|events| events.borrow_mut().push(event));
+}
+
+#[cfg(test)]
+pub(crate) fn take_clipboard_events() -> Vec<&'static str> {
+    CLIPBOARD_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+}
+
+/// Clears the clipboard for an upload job with `AutoClearClipboard` on. Callers place
+/// this at the job start point for their path: captures clear before the after-capture
+/// clipboard copies, file, text, shorten and share jobs clear once their input is in
+/// memory. Headless mode never touches the real clipboard.
+pub(crate) fn clear_clipboard_for_upload_job(task: &TaskSettings) {
+    if !should_clear_clipboard(Some(task)) {
+        return;
+    }
+    #[cfg(test)]
+    record_clipboard_event("clear");
+    if !crate::store_settings::headless() {
+        if let Err(err) = sharex_core::clipboard::clear() {
+            log::warn!("failed to clear clipboard at upload start: {err}");
+        }
+    }
+}
+
 /// Routes and executes an upload through `FileTypeRoutes.json` (`DestinationInstance`s + sealed secrets),
 /// returning both the upload result and the resolved route destination for task/history host display.
 #[allow(clippy::too_many_arguments)]
@@ -118,16 +158,64 @@ pub(crate) fn upload_error_summary(errors: &[String]) -> String {
         .unwrap_or_else(|| sharex_l10n::tr(sharex_l10n::uploaders::Common_Unknown_error).into())
 }
 
+/// Applies `URLRegexReplace` to a manual upload result, writing the rewritten link back to
+/// `result.url` before any format entry is built from it, matching the task path. Returns the
+/// link to show and copy: the shortened link as returned, otherwise the rewritten result URL.
+fn rewrite_manual_result_url(
+    result: &mut UploadResult,
+    upload: &sharex_core::settings::TaskSettingsUpload,
+) -> String {
+    if upload.url_regex_replace && !result.url.is_empty() {
+        result.url = sharex_uploaders::url::regex_replace(
+            &result.url,
+            &upload.url_regex_replace_pattern,
+            &upload.url_regex_replace_replacement,
+        );
+    }
+    if !result.shortened_url.is_empty() {
+        result.shortened_url.clone()
+    } else {
+        result.url.clone()
+    }
+}
+
 fn apply_upload_result(store: AppStore, label: &str, result: UploadResult) {
+    apply_manual_result(store, label, result, false);
+}
+
+/// Shorten-only jobs keep the shortener link exactly as returned, matching the task path.
+fn apply_shortened_result(store: AppStore, label: &str, result: UploadResult) {
+    apply_manual_result(store, label, result, true);
+}
+
+fn apply_manual_result(store: AppStore, label: &str, mut result: UploadResult, shorten_only: bool) {
     if !result.errors.is_empty() {
         let summary = upload_error_summary(&result.errors);
         store.status_line.set(format!("{label} failed: {summary}"));
         return;
     }
-    let url = if !result.shortened_url.is_empty() {
-        result.shortened_url.clone()
+    // "Replace result URL using a regular expression" (`UploadSettings.URLRegexReplace`), with the default
+    // task settings like the other manual upload handling. Only the result URL is rewritten, never a
+    // shortened link (as in C# ShareX).
+    let upload = store.default_task_settings().upload();
+    let url = if shorten_only {
+        if !result.shortened_url.is_empty() {
+            result.shortened_url.clone()
+        } else {
+            result.url.clone()
+        }
     } else {
-        result.url.clone()
+        let _ = rewrite_manual_result_url(&mut result, &upload);
+        // Same order as the task path: regex first, then ResultForceHTTPS on all four
+        // upload result URL fields.
+        if store.default_task_settings().advanced().result_force_https {
+            result.force_https();
+        }
+        if !result.shortened_url.is_empty() {
+            result.shortened_url.clone()
+        } else {
+            result.url.clone()
+        }
     };
     if url.is_empty() {
         store.status_line.set(format!("{label} completed (no URL returned)."));
@@ -139,7 +227,12 @@ fn apply_upload_result(store: AppStore, label: &str, result: UploadResult) {
         .contains(AfterUploadTasks::CopyURLToClipboard)
         && !crate::store_settings::headless()
     {
-        if let Err(err) = sharex_core::clipboard::copy_text(&url) {
+        let format = store.default_task_settings().advanced().clipboard_content_format;
+        let entry = crate::store::after_upload_format_entry(None, &result, &result.shortened_url, &url);
+        let text = crate::store::apply_after_upload_format(&format, &entry);
+        if !text.is_empty()
+            && let Err(err) = sharex_core::clipboard::copy_text(&text)
+        {
             log::warn!("failed to copy upload URL to clipboard: {err}");
         }
     }
@@ -251,7 +344,7 @@ pub fn shorten_clipboard_url(store: AppStore) {
     let job = Job::default();
     let interaction: Arc<dyn sharex_uploaders::Interaction> = Arc::new(NoInteraction);
     let result = sharex_uploaders::shorten_url(&job, &cfg, &dests, url, &interaction);
-    apply_upload_result(store, "URL shortened", result);
+    apply_shortened_result(store, "URL shortened", result);
 }
 
 /// Custom Uploader settings view (`MainView::CustomUploaderSettings`).
@@ -291,6 +384,36 @@ mod tests {
             *SEEN.lock().unwrap(),
             "Image upload failed: Response status code does not indicate success: 429 (Too Many Requests)."
         );
+    }
+
+    #[test]
+    fn auto_clear_clipboard_needs_the_setting() {
+        let mut task = TaskSettings::default();
+        assert!(!should_clear_clipboard(None));
+        assert!(!should_clear_clipboard(Some(&task)));
+        task.advanced_settings = Some(sharex_core::settings::TaskSettingsAdvanced {
+            auto_clear_clipboard: true,
+            ..Default::default()
+        });
+        assert!(should_clear_clipboard(Some(&task)));
+    }
+
+    #[test]
+    fn manual_format_entry_sees_the_regex_rewritten_url() {
+        let mut upload = sharex_core::settings::TaskSettingsUpload::default();
+        upload.url_regex_replace = true;
+        let mut result = UploadResult {
+            url: "http://example.com/shot.png".into(),
+            ..Default::default()
+        };
+        let url = rewrite_manual_result_url(&mut result, &upload);
+        assert_eq!(url, "https://example.com/shot.png");
+        assert_eq!(result.url, "https://example.com/shot.png");
+        // $url, $result and an empty format all expand from the rewritten link.
+        let entry = crate::store::after_upload_format_entry(None, &result, &result.shortened_url, &url);
+        assert_eq!(crate::store::apply_after_upload_format("$url", &entry), url);
+        assert_eq!(crate::store::apply_after_upload_format("$result", &entry), url);
+        assert_eq!(crate::store::apply_after_upload_format("", &entry), url);
     }
 
     #[test]

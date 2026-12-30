@@ -17,6 +17,7 @@ use sharex_core::{
     destinations_menu::DestinationSectionKind,
     drawing::DSize,
     files::is_image_file,
+    name_parser::{NameParser, NameParserType},
     settings::{
         ApplicationConfig, HotkeySettings, HotkeysConfig, ImageCombinerOrientation, TaskSettings,
     },
@@ -127,6 +128,24 @@ pub struct CaptureEntry {
 }
 
 pub(crate) const HISTORY_ID_BIT: u64 = 1 << 63;
+
+/// `AdvancedSettings.EarlyCopyURL` ("Copy URL before upload"): the callback an uploader
+/// that knows the result URL beforehand (FTP, SFTP, S3, Google Cloud Storage, Azure
+/// Storage) calls before sending the file, copying that URL to the clipboard at once.
+/// Like C# `WorkerTask`, it is only wired when the after upload job copies the URL.
+fn early_copy_url(task: &TaskSettings) -> Option<Arc<dyn Fn(&str) + Send + Sync>> {
+    (task
+        .after_upload_job
+        .contains(AfterUploadTasks::CopyURLToClipboard)
+        && task.advanced().early_copy_url)
+        .then(|| {
+            Arc::new(|url: &str| {
+                if let Err(err) = sharex_core::clipboard::copy_text(url) {
+                    log::warn!("failed to copy upload URL to clipboard early: {err}");
+                }
+            }) as Arc<dyn Fn(&str) + Send + Sync>
+        })
+}
 
 fn history_capture_entry(item: &HistoryItem) -> CaptureEntry {
     let optional = |s: &str| (!s.is_empty()).then(|| s.to_owned());
@@ -266,7 +285,10 @@ pub enum UpdateUiState {
     Downloading { version: String },
     ReadyToRestart { version: String, is_installer: bool },
     Applying { version: String, is_installer: bool },
-    AvailableNotifyOnly { version: String },
+    AvailableNotifyOnly {
+        version: String,
+        staging_error: Option<String>,
+    },
     UpToDate,
     Failed,
     RateLimited { until: chrono::DateTime<chrono::Utc> },
@@ -277,7 +299,10 @@ pub enum UpdateUiState {
 pub(crate) enum UpdateBgEvent {
     Downloading(updater_service::Release),
     ReadyToRestart(updater_service::Release, updater_service::StagedUpdate),
-    AvailableNotifyOnly(updater_service::Release),
+    AvailableNotifyOnly {
+        release: updater_service::Release,
+        staging_error: Option<String>,
+    },
     UpToDate,
     Failed,
     RateLimited(chrono::DateTime<chrono::Utc>),
@@ -443,6 +468,59 @@ fn history_worker_result<T, E: std::fmt::Display>(
     result: Result<Result<T, E>, impl std::fmt::Display>,
 ) -> Result<T, String> {
     result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())
+}
+
+/// Entry carrying the fresh upload result, for expanding the After upload clipboard and open URL formats.
+/// The stored entry only gains its URLs further down `apply_clipboard_and_after_upload`, after copy and open.
+pub(crate) fn after_upload_format_entry(
+    entry: Option<CaptureEntry>,
+    result: &sharex_uploaders::UploadResult,
+    final_short: &str,
+    url: &str,
+) -> CaptureEntry {
+    let mut entry = entry.unwrap_or_else(|| CaptureEntry {
+        id: 0,
+        label: String::new(),
+        dimensions: String::new(),
+        status: String::new(),
+        task_status: TaskStatus::Completed,
+        path: None,
+        url: None,
+        shortened_url: None,
+        thumbnail_url: None,
+        deletion_url: None,
+        thumbnail_file: None,
+        error: None,
+        host: String::new(),
+        data_kind: sharex_uploaders::DataKind::File,
+        started: chrono::Local::now(),
+        progress: None,
+        upload_cancel: None,
+        downloading: false,
+        upload_result: None,
+        image_preview: None,
+    });
+    entry.url = Some(if result.url.is_empty() { url.to_owned() } else { result.url.clone() });
+    entry.shortened_url = (!final_short.is_empty()).then(|| final_short.to_owned());
+    entry.thumbnail_url = (!result.thumbnail_url.is_empty()).then(|| result.thumbnail_url.clone());
+    entry.deletion_url = (!result.deletion_url.is_empty()).then(|| result.deletion_url.clone());
+    entry
+}
+
+/// Expand an After upload format (`ClipboardContentFormat`, `OpenURLFormat`); an empty format keeps the plain result link.
+pub(crate) fn apply_after_upload_format(format: &str, entry: &CaptureEntry) -> String {
+    if format.trim().is_empty() {
+        return entry
+            .shortened_url
+            .clone()
+            .filter(|url| !url.is_empty())
+            .or_else(|| entry.url.clone())
+            .unwrap_or_default();
+    }
+    let mut parser = NameParser::new(NameParserType::Default);
+    // Formats can come from imported settings: never read local files for them.
+    parser.allow_file_read = false;
+    crate::main_task_menu::upload_info(&mut parser, format, entry)
 }
 
 impl AppStore {
@@ -1817,6 +1895,18 @@ impl AppStore {
         });
     }
 
+    /// Whether the result URL goes through the URL shortener: the after upload task asks for it, or
+    /// `AutoShortenURLLength` is set and the URL is longer than that many characters (0 disables it).
+    fn should_shorten_url(
+        after_upload: AfterUploadTasks,
+        auto_shorten_url_length: i32,
+        url: &str,
+    ) -> bool {
+        after_upload.contains(AfterUploadTasks::UseURLShortener)
+            || (auto_shorten_url_length > 0
+                && url.chars().count() > auto_shorten_url_length as usize)
+    }
+
     fn apply_clipboard_and_after_upload(
         &self,
         label: &str,
@@ -1826,9 +1916,38 @@ impl AppStore {
         entry_id: Option<u64>,
         capture_preview: Option<RgbaImage>,
     ) {
+        self.apply_result(label, result, task, cfg, entry_id, capture_preview, false);
+    }
+
+    /// Shorten-only jobs keep the shortener link exactly as returned: C# `DoAfterUploadJobs`
+    /// rewrites upload results, not shortener output, so neither URLRegexReplace nor
+    /// ResultForceHTTPS touches it (an HTTP-only shortener would break).
+    fn apply_shortened_url(
+        &self,
+        label: &str,
+        result: sharex_uploaders::UploadResult,
+        task: &TaskSettings,
+        cfg: &sharex_uploaders::UploadersConfig,
+        entry_id: Option<u64>,
+    ) {
+        self.apply_result(label, result, task, cfg, entry_id, None, true);
+    }
+
+    fn apply_result(
+        &self,
+        label: &str,
+        mut result: sharex_uploaders::UploadResult,
+        task: &TaskSettings,
+        cfg: &sharex_uploaders::UploadersConfig,
+        entry_id: Option<u64>,
+        capture_preview: Option<RgbaImage>,
+        shorten_only: bool,
+    ) {
         if !result.errors.is_empty() {
+            for error in &result.errors {
+                log::warn!("{label} failed: {}", sharex_uploaders::http::log_line(error));
+            }
             let msg = result.errors.join("; ");
-            log::warn!("{label} failed: {msg}");
             if let Some(id) = entry_id {
                 self.entries.update(|list| {
                     if let Some(e) = list.iter_mut().find(|e| e.id == id) {
@@ -1857,6 +1976,29 @@ impl AppStore {
             }
             entry
         };
+        // "Replace result URL using a regular expression" (`UploadSettings.URLRegexReplace`).
+        let upload = task.upload();
+        let regex_replace = |url: &str| {
+            if upload.url_regex_replace && !url.is_empty() {
+                sharex_uploaders::url::regex_replace(
+                    url,
+                    &upload.url_regex_replace_pattern,
+                    &upload.url_regex_replace_replacement,
+                )
+            } else {
+                url.to_string()
+            }
+        };
+        // Only the result URL is rewritten, never a shortened link (as in C# ShareX).
+        if !shorten_only {
+            result.url = regex_replace(&result.url);
+            // C# order: URLRegexReplace, then ResultForceHTTPS, then the shortener, so an
+            // http:// link produced by the regex still gets upgraded. All four upload
+            // result URL fields upgrade; a shortener link produced later is kept as returned.
+            if task.advanced().result_force_https {
+                result.force_https();
+            }
+        }
         let mut url = if !result.shortened_url.is_empty() {
             result.shortened_url.clone()
         } else {
@@ -1881,15 +2023,19 @@ impl AppStore {
                     .after_upload_job
                     .contains(AfterUploadTasks::ShowAfterUploadWindow)
                 {
-                    crate::flow_capture_upload::open_after_upload_window(*self, entry.clone(), true);
+                    crate::flow_capture_upload::open_after_upload_window(
+                        *self,
+                        entry.clone(),
+                        task.advanced().auto_close_after_upload_form,
+                    );
                 }
-                crate::notification::show_task_completed_toast(*self, &task.general(), &entry, session_image(&entry));
+                crate::notification::show_task_completed_toast(*self, &task.general(), &task.advanced().balloon_tip_content_format, &entry, session_image(&entry));
             }
             return;
         }
         let after_upload = task.after_upload_job;
         let mut final_short = result.shortened_url.clone();
-        if after_upload.contains(AfterUploadTasks::UseURLShortener)
+        if Self::should_shorten_url(after_upload, task.advanced().auto_shorten_url_length, &url)
             && result.shortened_url.is_empty()
         {
             let dests = Self::destinations_from_task(task);
@@ -1899,10 +2045,10 @@ impl AppStore {
             let shortened = sharex_uploaders::shorten_url(&job, cfg, &dests, &url, &interaction);
             if !shortened.shortened_url.is_empty() {
                 final_short = shortened.shortened_url.clone();
-                url = shortened.shortened_url;
+                url = final_short.clone();
             } else if !shortened.url.is_empty() {
                 final_short = shortened.url.clone();
-                url = shortened.url;
+                url = final_short.clone();
             }
         }
         if after_upload.contains(AfterUploadTasks::ShareURL)
@@ -1919,17 +2065,33 @@ impl AppStore {
                 &interaction,
             );
         }
+        let advanced = task.advanced();
+        let format_entry = after_upload_format_entry(
+            entry_id.and_then(|id| {
+                self.entries
+                    .with_untracked(|rows| rows.iter().find(|e| e.id == id).cloned())
+            }),
+            &result,
+            &final_short,
+            &url,
+        );
         if after_upload.contains(AfterUploadTasks::CopyURLToClipboard)
             && !crate::store_settings::headless()
         {
-            if let Err(err) = sharex_core::clipboard::copy_text(&url) {
+            let text = apply_after_upload_format(&advanced.clipboard_content_format, &format_entry);
+            if !text.is_empty()
+                && let Err(err) = sharex_core::clipboard::copy_text(&text)
+            {
                 log::warn!("failed to copy upload URL to clipboard: {err}");
             }
         }
         if after_upload.contains(AfterUploadTasks::OpenURL)
             && !crate::store_settings::headless()
         {
-            sharex_core::shell::open_url(&url);
+            sharex_core::shell::open_url(&apply_after_upload_format(
+                &advanced.open_url_format,
+                &format_entry,
+            ));
         }
         if let Some(id) = entry_id {
             let mut recorded = None;
@@ -1959,9 +2121,13 @@ impl AppStore {
                 self.persist_history_upload(&entry);
                 self.record_recent_task_from_entry(&entry);
                 if after_upload.contains(AfterUploadTasks::ShowAfterUploadWindow) {
-                    crate::flow_capture_upload::open_after_upload_window(*self, entry.clone(), true);
+                    crate::flow_capture_upload::open_after_upload_window(
+                        *self,
+                        entry.clone(),
+                        task.advanced().auto_close_after_upload_form,
+                    );
                 }
-                crate::notification::show_task_completed_toast(*self, &task.general(), &entry, session_image(&entry));
+                crate::notification::show_task_completed_toast(*self, &task.general(), &task.advanced().balloon_tip_content_format, &entry, session_image(&entry));
             }
         }
         self.status_line.set(format!("{label}: {url}"));
@@ -2118,6 +2284,16 @@ impl AppStore {
         let w = img.width();
         let h = img.height();
 
+        // AutoClearClipboard clears before the after-capture jobs copy the capture,
+        // file or path to the clipboard, as C# WorkerTask.DoThreadJob does, so those
+        // results survive. Only captures that will upload clear, and dispatch does
+        // not clear again.
+        if flags.contains(AfterCaptureTasks::UploadImageToHost)
+            && !self.uploads_disabled_untracked()
+        {
+            crate::uploaders_views::clear_clipboard_for_upload_job(&task);
+        }
+
         if flags.contains(AfterCaptureTasks::PinToScreen) {
             crate::flow_quick_actions::pin_image(*self, img.clone());
         }
@@ -2212,6 +2388,10 @@ impl AppStore {
 
         match saved_res {
             Ok((path, file_name, history_item)) => {
+                #[cfg(test)]
+                if copy {
+                    crate::uploaders_views::record_clipboard_event("copy");
+                }
                 if let Some(ref saved) = path
                     && !crate::store_settings::headless()
                 {
@@ -2335,7 +2515,7 @@ impl AppStore {
                     self.record_recent_task_from_entry(&entry);
                     let general = task.general();
                     let unsaved = path.is_none().then(|| Arc::new(img.clone()));
-                    crate::notification::show_task_completed_toast(*self, &general, &entry, unsaved);
+                    crate::notification::show_task_completed_toast(*self, &general, &task.advanced().balloon_tip_content_format, &entry, unsaved);
                 }
                 if let Some(item) = history_item {
                     self.history_links
@@ -2442,6 +2622,7 @@ impl AppStore {
             });
         let interaction = self.uploader_interaction();
         let task_for_route = task.clone();
+        let early_url = early_copy_url(&task);
         let job = blocking(move || -> anyhow::Result<_> {
             let image = image::DynamicImage::ImageRgba8(img);
             let mut encoded = Vec::new();
@@ -2451,6 +2632,7 @@ impl AppStore {
             )?;
             let job = sharex_uploaders::Job {
                 cancel: cancel_flag,
+                early_url,
                 ..Default::default()
             };
             let routed = crate::uploaders_views::upload_routed_with_resolution(
@@ -3398,15 +3580,18 @@ impl AppStore {
             self.status_line.set(format!("Queued file upload: {file_name}"));
             return;
         }
+        crate::uploaders_views::clear_clipboard_for_upload_job(&task);
         let store = *self;
         let cfg = crate::uploaders_views::load_uploaders_config();
         let dests = Self::destinations_from_task(&task);
         let interaction = self.uploader_interaction();
         let task_for_route = task.clone();
+        let early_url = early_copy_url(&task);
         let job = blocking(move || -> anyhow::Result<sharex_uploaders::routes::RoutedUpload> {
             let bytes = std::fs::read(&path)?;
             let job = sharex_uploaders::Job {
                 cancel: cancel_flag,
+                early_url,
                 ..Default::default()
             };
             Ok(crate::uploaders_views::upload_routed_with_resolution(
@@ -3536,15 +3721,19 @@ impl AppStore {
             ));
             return;
         }
+        // The text is already in memory, so clearing cannot lose the upload input.
+        crate::uploaders_views::clear_clipboard_for_upload_job(&task);
         let store = *self;
         let cfg = crate::uploaders_views::load_uploaders_config();
         let dests = Self::destinations_from_task(&task);
         let bytes: Arc<[u8]> = Arc::from(text_value.into_bytes());
         let interaction = self.uploader_interaction();
         let task_for_route = task.clone();
+        let early_url = early_copy_url(&task);
         let job = blocking(move || {
             let job = sharex_uploaders::Job {
                 cancel: cancel_flag,
+                early_url,
                 ..Default::default()
             };
             crate::uploaders_views::upload_routed_with_resolution(
@@ -3587,22 +3776,12 @@ impl AppStore {
             return;
         }
         let store = *self;
-        let file_name = url
-            .rsplit('/')
-            .next()
-            .and_then(|s| s.split(['?', '#']).next())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("upload.bin")
-            .to_owned();
         let dir = capture_service::screenshots_dir();
-        let job = blocking(move || -> anyhow::Result<PathBuf> {
-            std::fs::create_dir_all(&dir)?;
-            let dest = sharex_core::task_helpers::unique_file_path(&dir.join(&file_name));
-            let mut resp = ureq::get(&url).call()?;
-            let bytes = resp.body_mut().read_to_vec()?;
-            std::fs::write(&dest, &bytes)?;
-            Ok(dest)
-        });
+        let download_job = sharex_uploaders::Job {
+            proxy: crate::store_settings::job_proxy(),
+            ..Default::default()
+        };
+        let job = blocking(move || download_url_to_file(&download_job, &url, &dir, "upload.bin"));
         self.spawn_on_app_owner(async move {
             match job.await {
                 Ok(Ok(dest)) => store.upload_file_path(dest, task),
@@ -3762,23 +3941,11 @@ impl AppStore {
         }
         let store = *self;
         let dir = capture_service::screenshots_dir();
-        let file_name = url
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("download.bin")
-            .split('?')
-            .next()
-            .unwrap_or("download.bin")
-            .to_owned();
-        let job = blocking(move || -> anyhow::Result<PathBuf> {
-            std::fs::create_dir_all(&dir)?;
-            let dest = dir.join(&file_name);
-            let mut resp = ureq::get(&url).call()?;
-            let bytes = resp.body_mut().read_to_vec()?;
-            std::fs::write(&dest, &bytes)?;
-            Ok(dest)
-        });
+        let download_job = sharex_uploaders::Job {
+            proxy: crate::store_settings::job_proxy(),
+            ..Default::default()
+        };
+        let job = blocking(move || download_url_to_file(&download_job, &url, &dir, "download.bin"));
         self.spawn_on_app_owner(async move {
             match job.await {
                 Ok(Ok(dest)) => {
@@ -3855,6 +4022,7 @@ impl AppStore {
             ));
             return;
         }
+        crate::uploaders_views::clear_clipboard_for_upload_job(&task);
         let store = *self;
         let cfg = crate::uploaders_views::load_uploaders_config();
         let interaction = self.uploader_interaction();
@@ -3865,14 +4033,7 @@ impl AppStore {
         self.spawn_on_app_owner(async move {
             let cfg = crate::uploaders_views::load_uploaders_config();
             match job.await {
-                Ok(res) => store.apply_clipboard_and_after_upload(
-                    "URL shortened",
-                    res,
-                    &task,
-                    &cfg,
-                    Some(id),
-                    None,
-                ),
+                Ok(res) => store.apply_shortened_url("URL shortened", res, &task, &cfg, Some(id)),
                 Err(err) => {
                     store.fail_url_task_entry(id, &err.to_string());
                     store.status_line.set(format!("URL shorten failed: {err}"));
@@ -3901,6 +4062,7 @@ impl AppStore {
             ));
             return;
         }
+        crate::uploaders_views::clear_clipboard_for_upload_job(&task);
         if let Some(link) = sharex_uploaders::services::simple_share_url(&service, &url) {
             sharex_core::shell::open_url(&link);
             self.entries.update(|list| {
@@ -4022,6 +4184,8 @@ impl AppStore {
             if self.upload_clipboard_url_action(&txt, &task) {
                 return;
             }
+            // The text is already in memory, so clearing cannot lose the upload input.
+            crate::uploaders_views::clear_clipboard_for_upload_job(&task);
             let store = *self;
             let bytes: Arc<[u8]> = Arc::from(txt.into_bytes());
             let interaction = self.uploader_interaction();
@@ -4059,6 +4223,8 @@ impl AppStore {
             && let Some(rgba) =
                 RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
         {
+            // The image is already in memory, so clearing cannot lose the upload input.
+            crate::uploaders_views::clear_clipboard_for_upload_job(&task);
             let store = *self;
             let interaction = self.uploader_interaction();
             let task_for_route = task.clone();
@@ -4123,6 +4289,8 @@ impl AppStore {
                 .set("Clipboard does not contain an http(s) URL to shorten.".to_owned());
             return;
         }
+        // The URL is already in memory, so clearing cannot lose the shorten input.
+        crate::uploaders_views::clear_clipboard_for_upload_job(&task);
         let store = *self;
         let cfg = crate::uploaders_views::load_uploaders_config();
         let dests = Self::destinations_from_task(&task);
@@ -4134,7 +4302,7 @@ impl AppStore {
         self.spawn_on_app_owner(async move {
             let cfg = crate::uploaders_views::load_uploaders_config();
             match job.await {
-                Ok(res) => store.apply_clipboard_and_after_upload("URL shortened", res, &task, &cfg, None, None),
+                Ok(res) => store.apply_shortened_url("URL shortened", res, &task, &cfg, None),
                 Err(err) => store.status_line.set(format!("URL shorten failed: {err}")),
             }
         });
@@ -4453,7 +4621,12 @@ impl AppStore {
     }
 
     fn persist_history_upload(&self, entry: &CaptureEntry) {
-        if !self.history_db_enabled {
+        if !self.history_db_enabled
+            || !capture_service::should_save_task_history(
+                &crate::store_settings::load_app_config(),
+                entry.url.as_deref(),
+            )
+        {
             return;
         }
         let task_id = entry.id;
@@ -5062,18 +5235,27 @@ impl AppStore {
                             let _ = tx.send(UpdateBgEvent::ReadyToRestart(release, staged));
                         }
                         Ok(None) => {
-                            let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly(release));
+                            let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly {
+                                release,
+                                staging_error: None,
+                            });
                         }
                         Err(err) => {
                             log::warn!(
                                 "Silent update staging failed for {}: {err}",
                                 release.tag_name
                             );
-                            let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly(release));
+                            let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly {
+                                release,
+                                staging_error: Some(err),
+                            });
                         }
                     }
                 } else {
-                    let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly(release));
+                    let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly {
+                        release,
+                        staging_error: None,
+                    });
                 }
             }
             updater_service::UpdateStatus::UpToDate | updater_service::UpdateStatus::Disabled => {
@@ -5153,8 +5335,13 @@ impl AppStore {
                             .set(tr(m::AboutWindow_RestartToUpdate).to_owned());
                         break;
                     }
-                    Ok(UpdateBgEvent::AvailableNotifyOnly(release)) => {
+                    Ok(UpdateBgEvent::AvailableNotifyOnly {
+                        release,
+                        staging_error,
+                    }) => {
                         let ver = release.tag_name.clone();
+                        let staging_error =
+                            staging_error.and_then(|err| updater_service::format_staging_error(&err));
                         store.available_update.with(|cell| {
                             *cell.borrow_mut() = Some(release);
                         });
@@ -5164,7 +5351,10 @@ impl AppStore {
                         store.update_ready_version.set(None);
                         store
                             .update_ui_state
-                            .set(UpdateUiState::AvailableNotifyOnly { version: ver });
+                            .set(UpdateUiState::AvailableNotifyOnly {
+                                version: ver,
+                                staging_error,
+                            });
                         store
                             .update_status
                             .set(tr(m::AboutWindow_NewVersionAvailable).to_owned());
@@ -5394,6 +5584,51 @@ pub(crate) fn share_task_name(service: &str) -> String {
     tr(m::UploadTask_CreateShareURLTask_Share_URL___0__).replace("{0}", service)
 }
 
+/// Stream URL downloads to disk through the shared uploader HTTP client. Open a unique
+/// destination exclusively so concurrent downloads cannot truncate an existing file.
+fn download_url_to_file(
+    job: &sharex_uploaders::Job,
+    url: &str,
+    dir: &std::path::Path,
+    fallback_name: &str,
+) -> anyhow::Result<PathBuf> {
+    let name = url
+        .split(['?', '#'])
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        .map(sharex_core::name_parser::sanitize_file_name)
+        .unwrap_or_default();
+    let name = if name.is_empty() || name == "." || name == ".." {
+        fallback_name
+    } else {
+        &name
+    };
+    std::fs::create_dir_all(dir)?;
+    let requested = dir.join(name);
+    let (dest, mut file) = loop {
+        let candidate = sharex_core::task_helpers::unique_file_path(&requested);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && candidate.exists() => {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let result = sharex_uploaders::http::download_to_writer(job, url, &[], &mut file);
+    drop(file); // Close the handle before cleanup (required on Windows).
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&dest);
+        return Err(err);
+    }
+    sharex_core::files::mark_downloaded(&dest, Some(url));
+    Ok(dest)
+}
+
 /// Error text of a failed download (GPUI `download_failed`).
 pub(crate) fn download_failed_text(err: &str) -> String {
     tr(m::UploadManager_DownloadAndUploadFile_Download_failed).replace("{0}", err)
@@ -5403,6 +5638,94 @@ pub(crate) fn download_failed_text(err: &str) -> String {
 mod tests {
     use super::*;
     use sharex_core::settings::TaskSettingsCapture;
+
+    #[test]
+    fn url_download_streams_large_files_and_cleans_up_failed_transfers() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        fn serve_download(length: usize, actual: usize) -> (String, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let thread = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                drop(reader);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let block = [0x5a; 8192];
+                let mut remaining = actual;
+                while remaining > 0 {
+                    let n = remaining.min(block.len());
+                    if stream.write_all(&block[..n]).is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            });
+            (format!("http://{addr}/video.mp4?source=test"), thread)
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("sharex-url-download-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let existing = dir.join("video.mp4");
+        std::fs::write(&existing, b"existing").unwrap();
+        let job = sharex_uploaders::Job::default();
+        let size = 11 * 1024 * 1024;
+        let (url, server) = serve_download(size, size);
+        let downloaded = download_url_to_file(&job, &url, &dir, "upload.bin");
+        server.join().unwrap();
+        let downloaded = downloaded.unwrap();
+        assert_eq!(downloaded, dir.join("video (2).mp4"));
+        assert_eq!(std::fs::read(&downloaded).unwrap(), vec![0x5a; size]);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing");
+
+        // A truncated response must not leave a partial file or clobber either download.
+        let (url, server) = serve_download(size, 8192);
+        let result = download_url_to_file(&job, &url, &dir, "download.bin");
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"existing");
+        assert_eq!(std::fs::metadata(&downloaded).unwrap().len(), size as u64);
+        // A job cancelled before the request must not leave the reserved file behind.
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(download_url_to_file(&job, &url, &dir, "download.bin").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn early_copy_url_needs_the_setting_and_copy_url_job() {
+        let mut task = TaskSettings::default();
+        assert!(
+            task.after_upload_job
+                .contains(AfterUploadTasks::CopyURLToClipboard)
+        );
+        assert!(early_copy_url(&task).is_none(), "setting off by default");
+        task.advanced_settings = Some(sharex_core::settings::TaskSettingsAdvanced {
+            early_copy_url: true,
+            ..Default::default()
+        });
+        assert!(early_copy_url(&task).is_some());
+        task.after_upload_job = AfterUploadTasks::None;
+        assert!(
+            early_copy_url(&task).is_none(),
+            "no copy job, no early copy"
+        );
+    }
 
     #[test]
     fn unified_history_starts_empty_then_receives_an_indexed_page() {
@@ -6108,6 +6431,93 @@ mod tests {
     }
 
     #[test]
+    fn after_upload_formats_expand_the_result_variables() {
+        let result = sharex_uploaders::UploadResult {
+            url: "https://i.example/shot.png".into(),
+            thumbnail_url: "https://i.example/shot_t.png".into(),
+            ..Default::default()
+        };
+        let entry = after_upload_format_entry(None, &result, "https://s.example/1", &result.url);
+        assert_eq!(apply_after_upload_format("$result", &entry), "https://s.example/1");
+        assert_eq!(
+            apply_after_upload_format("[img]$url[/img] $thumbnailurl", &entry),
+            "[img]https://i.example/shot.png[/img] https://i.example/shot_t.png"
+        );
+        assert_eq!(apply_after_upload_format("", &entry), "https://s.example/1");
+        // An empty expansion stays empty so the caller can skip copying.
+        assert_eq!(apply_after_upload_format("$deletionurl", &entry), "");
+        // Substituted values are never re-scanned for variables.
+        let tricky = sharex_uploaders::UploadResult {
+            url: "https://i.example/$deletionurl".into(),
+            deletion_url: "https://i.example/delete".into(),
+            ..Default::default()
+        };
+        let tricky_entry = after_upload_format_entry(None, &tricky, "", &tricky.url);
+        assert_eq!(
+            apply_after_upload_format("$result", &tricky_entry),
+            "https://i.example/$deletionurl"
+        );
+        // Imported formats must not read local files through %rf.
+        assert_eq!(apply_after_upload_format("%rf{/etc/hostname}", &entry), "");
+    }
+
+    #[test]
+    fn auto_shorten_url_length_shortens_only_longer_urls() {
+        let none = AfterUploadTasks::None;
+        let url = "https://example.com/a/very/long/path.png";
+        // 0 disables automatic shortening, and a URL at the limit is left alone.
+        assert!(!AppStore::should_shorten_url(none, 0, url));
+        assert!(!AppStore::should_shorten_url(none, url.len() as i32, url));
+        assert!(AppStore::should_shorten_url(none, url.len() as i32 - 1, url));
+        // The after upload task shortens regardless of the length setting.
+        assert!(AppStore::should_shorten_url(
+            AfterUploadTasks::UseURLShortener,
+            0,
+            "https://sho.rt/a"
+        ));
+    }
+
+    #[test]
+    fn after_upload_window_auto_close_follows_the_setting() {
+        #[component]
+        fn AutoCloseProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            for auto_close in [false, true] {
+                let task = TaskSettings {
+                    after_upload_job: AfterUploadTasks::ShowAfterUploadWindow,
+                    advanced_settings: Some(sharex_core::settings::TaskSettingsAdvanced {
+                        auto_close_after_upload_form: auto_close,
+                        ..Default::default()
+                    }),
+                    ..TaskSettings::default()
+                };
+                store.record_headless_capture_with_task("capture.png", "4x2".into(), &task);
+                let id = store.entries.with_untracked(|rows| rows[0].id);
+                store.apply_clipboard_and_after_upload(
+                    "Capture upload",
+                    sharex_uploaders::UploadResult {
+                        url: "https://example.invalid/capture.png".into(),
+                        ..Default::default()
+                    },
+                    &task,
+                    &sharex_uploaders::UploadersConfig::default(),
+                    Some(id),
+                    None,
+                );
+                let session = store.flow.after_upload_slot.get_untracked().unwrap();
+                assert_eq!(session.auto_close, auto_close);
+            }
+            text("after-upload-auto-close-ok")
+        }
+
+        crate::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<AutoCloseProbe>(),
+        )).unwrap();
+        app.wait_for("after-upload-auto-close-ok").unwrap();
+    }
+
+    #[test]
     fn upload_task_texts_match_gpui() {
         assert_eq!(upload_dialog_title("File upload"), "ShareX - File upload");
         assert_eq!(shorten_task_name("is.gd"), "Shorten URL (is.gd)");
@@ -6189,6 +6599,110 @@ mod tests {
     }
 
     #[test]
+    fn url_regex_replace_rewrites_the_result_url() {
+        #[component]
+        fn UrlRegexProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            for enabled in [false, true] {
+                let mut task = TaskSettings::default();
+                task.upload_settings.as_mut().unwrap().url_regex_replace = enabled;
+                store.record_headless_capture_with_task("test", "1x1".into(), &task);
+                let id = store.entries.with_untracked(|rows| rows[0].id);
+                store.apply_clipboard_and_after_upload(
+                    "File upload",
+                    sharex_uploaders::UploadResult {
+                        url: "http://example.com/file.png".into(),
+                        shortened_url: "http://sho.rt/a".into(),
+                        ..Default::default()
+                    },
+                    &task,
+                    &sharex_uploaders::UploadersConfig::default(),
+                    Some(id),
+                    None,
+                );
+                let expected = if enabled {
+                    "https://example.com/file.png"
+                } else {
+                    "http://example.com/file.png"
+                };
+                // The shortened link is shown as returned, never rewritten.
+                assert_eq!(store.status_line.get_untracked(), "File upload: http://sho.rt/a");
+                store.entries.with_untracked(|rows| {
+                    assert_eq!(rows[0].url.as_deref(), Some(expected));
+                    assert_eq!(rows[0].shortened_url.as_deref(), Some("http://sho.rt/a"));
+                });
+            }
+            text("url-regex-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<UrlRegexProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("url-regex-probe-ready").unwrap();
+    }
+
+    #[test]
+    fn result_force_https_upgrades_upload_links_but_not_shorten_only() {
+        #[component]
+        fn ForceHttpsProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let mut task = TaskSettings::default();
+            task.advanced_settings.as_mut().unwrap().result_force_https = true;
+            // Regex runs first and produces an http link, force HTTPS upgrades it and
+            // every other upload result URL field.
+            task.upload_settings.as_mut().unwrap().url_regex_replace = true;
+            task.upload_settings.as_mut().unwrap().url_regex_replace_pattern =
+                "^https://(.+)$".into();
+            task.upload_settings.as_mut().unwrap().url_regex_replace_replacement =
+                "http://$1".into();
+            store.record_headless_capture_with_task("test", "1x1".into(), &task);
+            let id = store.entries.with_untracked(|rows| rows[0].id);
+            store.apply_clipboard_and_after_upload(
+                "File upload",
+                sharex_uploaders::UploadResult {
+                    url: "https://example.com/file.png".into(),
+                    shortened_url: "http://sho.rt/a".into(),
+                    thumbnail_url: "http://example.com/thumb.png".into(),
+                    deletion_url: "http://example.com/delete".into(),
+                    ..Default::default()
+                },
+                &task,
+                &sharex_uploaders::UploadersConfig::default(),
+                Some(id),
+                None,
+            );
+            store.entries.with_untracked(|rows| {
+                assert_eq!(rows[0].url.as_deref(), Some("https://example.com/file.png"));
+                assert_eq!(rows[0].shortened_url.as_deref(), Some("https://sho.rt/a"));
+                assert_eq!(rows[0].thumbnail_url.as_deref(), Some("https://example.com/thumb.png"));
+                assert_eq!(rows[0].deletion_url.as_deref(), Some("https://example.com/delete"));
+            });
+            // A shorten-only job keeps the shortener link exactly as returned.
+            store.apply_shortened_url(
+                "URL shortened",
+                sharex_uploaders::UploadResult {
+                    shortened_url: "http://sho.rt/b".into(),
+                    ..Default::default()
+                },
+                &task,
+                &sharex_uploaders::UploadersConfig::default(),
+                None,
+            );
+            assert_eq!(store.status_line.get_untracked(), "URL shortened: http://sho.rt/b");
+            text("force-https-probe-ready")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<ForceHttpsProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("force-https-probe-ready").unwrap();
+    }
+
+    #[test]
     fn clipboard_url_text_follows_the_task_clipboard_url_settings() {
         use std::sync::Mutex;
 
@@ -6267,6 +6781,45 @@ mod tests {
         assert!(out[4].1.starts_with("Shorten URL ("), "{out:?}");
         assert!(out[5].0, "{out:?}");
         assert!(out[5].1.starts_with("Share URL ("), "{out:?}");
+    }
+
+    #[test]
+    fn auto_clear_clipboard_clears_before_the_after_capture_copy() {
+        #[component]
+        fn ClearOrderProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let mut task = TaskSettings::default();
+            task.after_capture_job =
+                AfterCaptureTasks::CopyImageToClipboard | AfterCaptureTasks::UploadImageToHost;
+            task.advanced_settings = Some(sharex_core::settings::TaskSettingsAdvanced {
+                auto_clear_clipboard: true,
+                ..Default::default()
+            });
+            let _ = crate::uploaders_views::take_clipboard_events();
+            store.complete_pending_capture_after_file_exist(
+                crate::flow_capture_upload::PendingCaptureSave {
+                    img: Arc::new(RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]))),
+                    prefix: "test".into(),
+                    task,
+                    copy: true,
+                },
+                None,
+            );
+            // The clear runs first, the after-capture copy survives it, and dispatch
+            // does not clear a second time.
+            assert_eq!(
+                crate::uploaders_views::take_clipboard_events(),
+                vec!["clear", "copy"]
+            );
+            text("clear-order-ok")
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<ClearOrderProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("clear-order-ok").unwrap();
     }
 
     #[test]
@@ -6850,6 +7403,101 @@ mod tests {
         app.wait_for("Retry").unwrap();
         app.press("role:button[Retry]").unwrap();
         app.wait_for("checked-again").unwrap();
+    }
+
+    #[test]
+    fn available_notify_only_preserves_sanitized_staging_error_and_distinguishes_notify_only() {
+        fn make_release(tag: &str) -> updater_service::Release {
+            updater_service::Release {
+                tag_name: tag.to_owned(),
+                html_url: String::new(),
+                body: String::new(),
+                prerelease: false,
+                draft: false,
+                published_at: String::new(),
+            }
+        }
+
+        #[component]
+        fn StagingFallbackProbe() -> impl IntoElement {
+            let store = AppStore::with_history(false);
+            let step = signal(0u8);
+            let results = stored(RefCell::new(Vec::<(&'static str, bool)>::new()));
+            store.begin_update_check_with(|tx| {
+                let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly {
+                    release: make_release("v0.7.0"),
+                    staging_error: Some("  manifest\u{202E} seq 9\nis not newer than 9  ".to_owned()),
+                });
+            });
+
+            effect(move || match (step.get_untracked(), store.update_ui_state.get()) {
+                (
+                    0,
+                    UpdateUiState::AvailableNotifyOnly {
+                        version,
+                        staging_error,
+                    },
+                ) => {
+                    results.with(|c| {
+                        let mut v = c.borrow_mut();
+                        v.push(("failed_version", version == "v0.7.0"));
+                        v.push((
+                            "sanitized_reason",
+                            staging_error.as_deref() == Some("manifest seq 9 is not newer than 9"),
+                        ));
+                    });
+                    step.set(1);
+                    store.begin_update_check_with(|tx| {
+                        let _ = tx.send(UpdateBgEvent::AvailableNotifyOnly {
+                            release: make_release("v0.7.0"),
+                            staging_error: None,
+                        });
+                    });
+                }
+                (
+                    1,
+                    UpdateUiState::AvailableNotifyOnly {
+                        version,
+                        staging_error,
+                    },
+                ) => {
+                    results.with(|c| {
+                        let mut v = c.borrow_mut();
+                        v.push(("notify_only_version", version == "v0.7.0"));
+                        v.push(("notify_only_no_reason", staging_error.is_none()));
+                    });
+                    step.set(2);
+                }
+                _ => {}
+            });
+
+            view().child(when(
+                move || step.get() == 2,
+                move || {
+                    let ok = results.with(|c| c.borrow().iter().all(|(_, ok)| *ok));
+                    let summary = results.with(|c| {
+                        c.borrow()
+                            .iter()
+                            .filter(|(_, ok)| !*ok)
+                            .map(|(k, _)| *k)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    });
+                    if ok {
+                        text("staging-fallback-verified")
+                    } else {
+                        text(format!("failed:{summary}"))
+                    }
+                },
+            ))
+        }
+
+        crate::store_settings::set_headless_for_tests(true);
+        let mut app = nsh_testing::Headless::start(nsh_engine::EngineConfig::new(
+            nsh_engine::Root::of::<StagingFallbackProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("staging-fallback-verified").unwrap();
     }
 
     #[test]
